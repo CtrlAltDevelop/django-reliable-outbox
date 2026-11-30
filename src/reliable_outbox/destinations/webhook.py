@@ -70,7 +70,7 @@ def verify_signature(
         parts = dict(item.split("=", 1) for item in header.split(","))
         timestamp = int(parts["t"])
         received = parts["v1"]
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         return False
     current = time.time() if now is None else now
     if abs(current - timestamp) > tolerance:
