@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-30
+
+### Added
+
+- A three.js landing page under `docs/landing/`, served via GitHub Pages and
+  linked from the README.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
@@ -85,7 +92,8 @@ All notable changes to this project are documented here. The format follows
   `message_dead_lettered` signals for metrics.
 - Typed, validated settings under `RELIABLE_OUTBOX`; `py.typed`.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/releases/tag/v0.1.0
