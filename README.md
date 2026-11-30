@@ -8,6 +8,8 @@
 ![PostgreSQL](https://img.shields.io/badge/postgresql-15%20%7C%2016%20%7C%2017-336791)
 [![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits)
 
+**[→ Landing page](https://ctrlaltdevelop.github.io/django-reliable-outbox/landing/)**
+
 A transactional outbox and reliable background jobs for Django on PostgreSQL.
 Publish an event or enqueue a job **in the same transaction** as the data it's
 about. If the transaction commits, the work will happen, even if the process
