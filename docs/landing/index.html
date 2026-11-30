@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>django-reliable-outbox</title>
+<meta name="description" content="A transactional outbox and reliable background jobs for Django on PostgreSQL." />
+<link rel="icon" href="data:,">
+<style>
+  :root{
+    --bg:#0b0e14;
+    --bg-2:#10141d;
+    --panel:#141924;
+    --border:#242b3a;
+    --text:#e8ecf4;
+    --muted:#9aa5b8;
+    --accent:#5eead4;
+    --accent-2:#60a5fa;
+    --accent-3:#f472b6;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);}
+  body{overflow-x:hidden}
+
+  #scene{
+    position:fixed; inset:0; width:100%; height:100%; z-index:0;
+    background: radial-gradient(1200px 600px at 70% 20%, #121a2b 0%, var(--bg) 60%);
+  }
+
+  .wrap{position:relative; z-index:1}
+
+  header.hero{
+    min-height:100vh;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    text-align:center; padding:6rem 1.5rem 3rem;
+  }
+  .eyebrow{
+    font-family:var(--mono); font-size:.8rem; letter-spacing:.14em; text-transform:uppercase;
+    color:var(--accent); background:rgba(94,234,212,.08); border:1px solid rgba(94,234,212,.25);
+    padding:.35rem .8rem; border-radius:999px; margin-bottom:1.5rem;
+  }
+  h1{
+    font-size:clamp(2.2rem, 6vw, 4rem); line-height:1.05; margin:0 0 1rem;
+    letter-spacing:-0.02em;
+    background:linear-gradient(135deg, #fff 10%, var(--accent) 55%, var(--accent-2) 100%);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+  }
+  p.lede{
+    max-width:46rem; font-size:clamp(1rem,2.2vw,1.25rem); color:var(--muted); line-height:1.6;
+    margin:0 auto 2.25rem;
+  }
+  .cta-row{display:flex; gap:.9rem; flex-wrap:wrap; justify-content:center; margin-bottom:2.5rem}
+  .btn{
+    font-family:var(--sans); font-weight:600; font-size:.95rem; text-decoration:none;
+    padding:.75rem 1.4rem; border-radius:.6rem; border:1px solid var(--border);
+    color:var(--text); background:var(--panel); transition:transform .15s ease, border-color .15s ease, background .15s ease;
+  }
+  .btn:hover{transform:translateY(-2px); border-color:var(--accent)}
+  .btn.primary{
+    background:linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+    color:#06281f; border-color:transparent;
+  }
+  .badges{display:flex; gap:.5rem; flex-wrap:wrap; justify-content:center; opacity:.85}
+  .badges img{height:20px; border-radius:4px}
+
+  pre.code{
+    text-align:left; max-width:40rem; margin:2.5rem auto 0; padding:1.1rem 1.3rem;
+    background:var(--panel); border:1px solid var(--border); border-radius:.75rem;
+    font-family:var(--mono); font-size:.85rem; line-height:1.55; color:#c9d4e6;
+    overflow-x:auto;
+  }
+  .code .c1{color:var(--accent)}
+  .code .c2{color:var(--accent-2)}
+  .code .c3{color:#f0b65f}
+
+  section{max-width:72rem; margin:0 auto; padding:5rem 1.5rem}
+  h2{font-size:clamp(1.5rem,3vw,2.1rem); margin:0 0 .6rem; letter-spacing:-0.01em}
+  .section-lede{color:var(--muted); max-width:42rem; margin-bottom:2.5rem; line-height:1.6}
+
+  .grid{display:grid; grid-template-columns:repeat(auto-fit, minmax(240px,1fr)); gap:1.25rem}
+  .card{
+    background:var(--panel); border:1px solid var(--border); border-radius:1rem; padding:1.5rem;
+  }
+  .card h3{margin:0 0 .5rem; font-size:1.05rem}
+  .card p{margin:0; color:var(--muted); font-size:.9rem; line-height:1.55}
+  .card .dot{
+    display:inline-block; width:.55rem; height:.55rem; border-radius:50%; margin-right:.5rem;
+    background:var(--accent);
+  }
+
+  table.guarantees{width:100%; border-collapse:collapse; font-size:.9rem}
+  table.guarantees th, table.guarantees td{
+    text-align:left; padding:.8rem 1rem; border-bottom:1px solid var(--border); vertical-align:top;
+  }
+  table.guarantees th{color:var(--muted); font-weight:600; font-size:.78rem; text-transform:uppercase; letter-spacing:.06em}
+  table.guarantees td.yes{color:var(--accent); font-weight:600; white-space:nowrap}
+  table.guarantees td.no{color:var(--accent-3); font-weight:600; white-space:nowrap}
+
+  footer{
+    text-align:center; padding:3rem 1.5rem 4rem; color:var(--muted); font-size:.85rem;
+    border-top:1px solid var(--border);
+  }
+  footer a{color:var(--accent-2); text-decoration:none}
+  footer a:hover{text-decoration:underline}
+
+  @media (prefers-reduced-motion: reduce){
+    #scene{display:none}
+  }
+</style>
+</head>
+<body>
+
+<canvas id="scene"></canvas>
+
+<div class="wrap">
+  <header class="hero">
+    <span class="eyebrow">Django &middot; PostgreSQL &middot; At-least-once delivery</span>
+    <h1>One commit.<br/>Nothing lost.</h1>
+    <p class="lede">
+      A transactional outbox and reliable background jobs for Django on PostgreSQL.
+      Publish an event or enqueue a job in the same transaction as the data it's about.
+      If the transaction commits, the work happens &mdash; even if the process dies on the next line.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="https://github.com/CtrlAltDevelop/django-reliable-outbox">View on GitHub</a>
+      <a class="btn" href="https://pypi.org/project/django-reliable-outbox/">PyPI package</a>
+      <a class="btn" href="https://github.com/CtrlAltDevelop/django-reliable-outbox#readme">Read the docs</a>
+    </div>
+    <div class="badges">
+      <img alt="CI" src="https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml/badge.svg" />
+      <img alt="PyPI" src="https://img.shields.io/pypi/v/django-reliable-outbox.svg" />
+      <img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" />
+      <img alt="Python" src="https://img.shields.io/badge/python-3.12%2B-blue" />
+      <img alt="Django" src="https://img.shields.io/badge/django-5.2%20%7C%206.0-green" />
+      <img alt="PostgreSQL" src="https://img.shields.io/badge/postgresql-15%20%7C%2016%20%7C%2017-336791" />
+    </div>
+
+    <pre class="code"><span class="c1">from</span> django.db <span class="c1">import</span> transaction
+<span class="c1">from</span> reliable_outbox <span class="c1">import</span> publish, job
+
+<span class="c3">@job</span>(retries=<span class="c2">5</span>, backoff=<span class="c2">"exponential"</span>)
+<span class="c1">def</span> send_receipt(order_id: <span class="c1">int</span>) -&gt; <span class="c1">None</span>: ...
+
+<span class="c1">with</span> transaction.atomic():
+    order.save()
+    publish(<span class="c2">"order.created"</span>, {<span class="c2">"id"</span>: order.id}, key=<span class="c3">f"order-{order.id}"</span>)
+    send_receipt.enqueue(order.id)   <span class="c1"># runs only if this transaction commits</span></pre>
+  </header>
+
+  <section>
+    <h2>Two writes, one transaction</h2>
+    <p class="section-lede">
+      Saving to the database and telling another system about it are two writes to two
+      systems &mdash; and no transaction spans both. The outbox pattern turns it into one:
+      the event is a row in the same database, in the same transaction; a worker delivers
+      it afterwards and retries until it succeeds.
+    </p>
+    <div class="grid">
+      <div class="card">
+        <h3><span class="dot"></span>Events &amp; jobs</h3>
+        <p>Publish events routed to a destination, or enqueue background jobs with retries,
+           backoff and timeouts &mdash; all through the same outbox row.</p>
+      </div>
+      <div class="card">
+        <h3><span class="dot" style="background:var(--accent-2)"></span>Per-key ordering</h3>
+        <p>Messages sharing a key run one at a time, in insertion order, across every worker,
+           through retries. Different keys run in parallel.</p>
+      </div>
+      <div class="card">
+        <h3><span class="dot" style="background:var(--accent-3)"></span>Dead-lettering &amp; requeue</h3>
+        <p>Permanent failures land in a dead-letter state with their last error and traceback,
+           and can be requeued from the CLI or the admin.</p>
+      </div>
+      <div class="card">
+        <h3><span class="dot"></span>Pluggable destinations</h3>
+        <p>Local handlers, Redis Streams, Kafka or signed webhooks &mdash; route events by
+           pattern, no broker required for the simple case.</p>
+      </div>
+      <div class="card">
+        <h3><span class="dot" style="background:var(--accent-2)"></span>Inbox deduplication</h3>
+        <p>At-least-once means consumers see duplicates. Claim a message id in the same
+           transaction as the work and a duplicate becomes a no-op.</p>
+      </div>
+      <div class="card">
+        <h3><span class="dot" style="background:var(--accent-3)"></span>No broker to run</h3>
+        <p><code>NOTIFY</code> wakes idle workers on commit, with polling as a fallback.
+           Coordination is row locks alone &mdash; run as many workers as you like.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What's guaranteed</h2>
+    <p class="section-lede">
+      Every promise marked <strong>Yes</strong> is exercised by a test against a real
+      PostgreSQL server: rollback, crash and lease expiry, concurrent workers, ordering,
+      backoff, dead-lettering and webhook signatures.
+    </p>
+    <table class="guarantees">
+      <thead><tr><th></th><th>Guaranteed?</th></tr></thead>
+      <tbody>
+        <tr><td>Rolled-back transaction publishes nothing</td><td class="yes">Yes</td></tr>
+        <tr><td>Nothing lost once committed</td><td class="yes">Yes</td></tr>
+        <tr><td>Per-key order across all workers</td><td class="yes">Yes</td></tr>
+        <tr><td>External side effects happen exactly once</td><td class="no">No &mdash; at least once</td></tr>
+        <tr><td>Global order across keys</td><td class="no">No</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>
+    <p>
+      <a href="https://github.com/CtrlAltDevelop/django-reliable-outbox">GitHub</a> &middot;
+      <a href="https://pypi.org/project/django-reliable-outbox/">PyPI</a> &middot;
+      <a href="https://github.com/CtrlAltDevelop/django-reliable-outbox/blob/main/LICENSE">AGPL-3.0</a>
+    </p>
+    <p>Background animation rendered with <a href="https://threejs.org/">three.js</a> (vendored locally, no CDN).</p>
+  </footer>
+</div>
+
+<script type="module" src="./scene.js"></script>
+</body>
+</html>
