@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-11-30
+
+### Changed
+
+- Moved the landing page from `docs/landing/` to `docs/`, so it's served at
+  the GitHub Pages root instead of a `/landing/` subpath.
+
 ## [0.2.1] - 2026-11-30
 
 ### Added
