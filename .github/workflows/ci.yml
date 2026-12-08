@@ -22,7 +22,7 @@ jobs:
         include:
           - { python: "3.15", django: "5.2", postgres: "15" }
           - { python: "3.15", django: "6.0", postgres: "17" }
-    uses: CtrlAltDevelop/ci-workflows/.github/workflows/python-test.yml@v1.2.0
+    uses: CtrlAltDevelop/ci-workflows/.github/workflows/python-test.yml@v1.2.2
     permissions:
       contents: read
     with:
