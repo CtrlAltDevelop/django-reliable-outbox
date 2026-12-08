@@ -1,6 +1,6 @@
 [project]
 name = "django-reliable-outbox"
-version = "0.2.2"
+version = "0.2.3"
 description = "Transactional outbox and reliable background jobs for Django on PostgreSQL."
 readme = "README.md"
 license = "BSD-3-Clause"
