@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-08
+
+### Changed
+
+- Licensed under BSD-3-Clause; landing page published at the GitHub Pages root.
+
 ## [0.2.2] - 2026-11-30
 
 ### Changed
