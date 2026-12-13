@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Python 3.12 and newer is supported again (0.2.x required 3.15).
+- **Breaking:** Django 6.1 is now required; 5.2 and 6.0 are no longer supported.
+- Minimum versions of all optional dependencies raised to their latest releases.
+
 ## [0.2.3] - 2026-12-08
 
 ### Changed

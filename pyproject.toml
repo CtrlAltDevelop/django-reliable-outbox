@@ -6,32 +6,34 @@ readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 authors = [{ name = "Mohammad Zarif", email = "m.zarif1996@gmail.com" }]
-requires-python = ">=3.15"
+requires-python = ">=3.12"
 keywords = ["django", "outbox", "transactional-outbox", "background-jobs", "postgresql", "queue"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Web Environment",
     "Framework :: Django",
-    "Framework :: Django :: 5.2",
-    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Database",
     "Topic :: System :: Distributed Computing",
     "Typing :: Typed",
 ]
-dependencies = ["Django>=5.2,<6.1"]
+dependencies = ["Django>=6.1.4,<6.2"]
 
 [project.optional-dependencies]
 # LISTEN/NOTIFY wake-ups use psycopg 3. Without it the worker falls back to polling.
-psycopg = ["psycopg[binary]>=3.2"]
-redis = ["redis>=5.0"]
-kafka = ["confluent-kafka>=2.4"]
-prometheus = ["prometheus-client>=0.20"]
-opentelemetry = ["opentelemetry-api>=1.27"]
+psycopg = ["psycopg[binary]>=3.3.10"]
+redis = ["redis>=8.2.0"]
+kafka = ["confluent-kafka>=2.16.2"]
+prometheus = ["prometheus-client>=0.26.0"]
+opentelemetry = ["opentelemetry-api>=1.46.1"]
 
 [project.urls]
 Homepage = "https://github.com/CtrlAltDevelop/django-reliable-outbox"
@@ -41,20 +43,20 @@ Issues = "https://github.com/CtrlAltDevelop/django-reliable-outbox/issues"
 
 [dependency-groups]
 dev = [
-    "psycopg[binary]>=3.2",
-    "redis>=5.0",
-    "prometheus-client>=0.20",
-    "opentelemetry-sdk>=1.27",
-    "pytest>=8.3",
-    "pytest-django>=4.9",
-    "ruff>=0.8",
-    "mypy>=1.13",
-    "django-stubs[compatible-mypy]>=5.2",
-    "types-redis>=4.6",
+    "psycopg[binary]>=3.3.10",
+    "redis>=8.2.0",
+    "prometheus-client>=0.26.0",
+    "opentelemetry-sdk>=1.46.1",
+    "pytest>=9.2.0",
+    "pytest-django>=4.14.0",
+    "ruff>=0.17.7",
+    "mypy>=2.4.1",
+    "django-stubs[compatible-mypy]>=6.1.3",
+    "types-redis>=4.6.0.20241004",
 ]
 
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -65,7 +67,7 @@ include = ["/src/reliable_outbox", "/tests", "/README.md", "/CHANGELOG.md", "/LI
 
 [tool.ruff]
 line-length = 100
-target-version = "py315"
+target-version = "py312"
 src = ["src", "."]
 
 [tool.ruff.format]
@@ -91,7 +93,7 @@ ignore = [
 
 [tool.mypy]
 strict = true
-python_version = "3.15"
+python_version = "3.12"
 files = ["src", "tests", "bench"]
 mypy_path = ["src", "."]
 explicit_package_bases = true

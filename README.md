@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/django-reliable-outbox.svg)](https://pypi.org/project/django-reliable-outbox/)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/blob/main/LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
-![Django](https://img.shields.io/badge/django-5.2%20%7C%206.0-green)
+![Django](https://img.shields.io/badge/django-6.1-green)
 ![PostgreSQL](https://img.shields.io/badge/postgresql-15%20%7C%2016%20%7C%2017-336791)
 [![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits)
 
