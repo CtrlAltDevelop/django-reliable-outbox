@@ -104,6 +104,7 @@ class Job[**P, R]:
         priority: int | None = None,
         unique_key: str | None = None,
         on_conflict: OnConflict = "skip",
+        expires_at: datetime | None = None,
         using: str | None = None,
     ) -> uuid.UUID:
         """``enqueue`` with scheduling and ordering options that can't share its signature.
@@ -130,6 +131,7 @@ class Job[**P, R]:
             priority=self.priority if priority is None else priority,
             unique_key=unique_key,
             on_conflict=on_conflict,
+            expires_at=expires_at,
             using=using,
         )
 

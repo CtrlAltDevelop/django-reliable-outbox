@@ -20,7 +20,7 @@ from django.db import models, transaction
 from django.db.models.functions import Now
 
 from .conf import ON_CONFLICT_CHOICES, Backoff, OnConflict, check_priority, get_settings
-from .models import Kind, OutboxMessage
+from .models import Kind, OutboxMessage, Status
 
 
 class NotInTransaction(RuntimeError):
@@ -51,6 +51,7 @@ def write_message(
     priority: int = 0,
     unique_key: str | None = None,
     on_conflict: OnConflict = "skip",
+    expires_at: datetime | None = None,
 ) -> uuid.UUID:
     """Insert one row on the caller's connection. Shared by ``publish`` and jobs.
 
@@ -68,6 +69,8 @@ def write_message(
         raise ValueError("Pass run_at or delay, not both.")
     if run_at is not None and run_at.tzinfo is None:
         raise ValueError("run_at must be timezone-aware.")
+    if expires_at is not None and expires_at.tzinfo is None:
+        raise ValueError("expires_at must be timezone-aware.")
     if key == "":
         raise ValueError("key must be a non-empty string or None.")
     if unique_key == "":
@@ -97,6 +100,7 @@ def write_message(
         "backoff": backoff,
         "priority": priority,
         "unique_key": unique_key,
+        "expires_at": expires_at,
     }
     if scheduled is not None:
         fields["run_at"] = scheduled
@@ -116,6 +120,13 @@ def _write_unique(
     """Insert unless a pending twin exists (``ON CONFLICT DO NOTHING``), then settle which won."""
     message_id: uuid.UUID = fields["message_id"]
     twin = {"name": fields["name"], "unique_key": fields["unique_key"], "status": "pending"}
+    # An expired twin must not hold the key against a fresh call.
+    manager.filter(**twin, expires_at__lte=Now()).filter(_unleased()).update(
+        status=Status.CANCELLED,
+        completed_at=Now(),
+        cancelled_by="expiry",
+        cancel_reason="expired",
+    )
     # The twin can be delivered between our failed insert and the lookup, so
     # try again; the next insert then succeeds.
     for _ in range(_UNIQUE_ATTEMPTS):
@@ -128,18 +139,23 @@ def _write_unique(
             # the row keeps its id, so moving it to another key would reorder it.
             replaced = (
                 manager.filter(message_id=existing, status="pending")
-                .filter(models.Q(locked_until__isnull=True) | models.Q(locked_until__lt=Now()))
+                .filter(_unleased())
                 .update(
                     payload=fields["payload"],
                     headers=fields["headers"],
                     priority=fields["priority"],
                     run_at=fields.get("run_at", Now()),
+                    expires_at=fields["expires_at"],
                 )
             )
             if not replaced and not manager.filter(message_id=existing, status="pending").exists():
                 continue  # delivered in the meantime: insert a fresh row
         return existing
     raise RuntimeError(f"Could not settle unique message {fields['name']!r}; try again.")
+
+
+def _unleased() -> models.Q:
+    return models.Q(locked_until__isnull=True) | models.Q(locked_until__lt=Now())
 
 
 def publish(
@@ -153,6 +169,7 @@ def publish(
     delay: timedelta | None = None,
     max_attempts: int | None = None,
     priority: int = 0,
+    expires_at: datetime | None = None,
     using: str | None = None,
 ) -> uuid.UUID:
     """Record an event, to be delivered only if the surrounding transaction commits.
@@ -160,7 +177,8 @@ def publish(
     ``payload`` must be JSON-serialisable (Django's encoder, so dates, UUIDs and
     decimals are accepted and arrive as strings). Messages that share a ``key``
     are delivered one at a time in insertion order; a higher ``priority`` is
-    claimed first, but never ahead of an older message of its own key. Returns the ``message_id``
+    claimed first, but never ahead of an older message of its own key. A message
+    not delivered by ``expires_at`` is cancelled instead. Returns the ``message_id``
     consumers can deduplicate on.
     """
     if not event_type:
@@ -183,5 +201,6 @@ def publish(
         max_attempts=max_attempts or config.MAX_ATTEMPTS,
         backoff=config.BACKOFF,
         priority=priority,
+        expires_at=expires_at,
         using=using,
     )

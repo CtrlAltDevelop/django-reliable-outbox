@@ -37,13 +37,14 @@ class StateFilter(admin.SimpleListFilter):
     ) -> QuerySet[OutboxMessage]:
         pending = queryset.filter(status=Status.PENDING)
         unleased = Q(locked_until__isnull=True) | Q(locked_until__lt=Now())
+        unexpired = Q(expires_at__isnull=True) | Q(expires_at__gt=Now())
         match self.value():
             case "ready":
-                return pending.filter(unleased, run_at__lte=Now())
+                return pending.filter(unleased, unexpired, run_at__lte=Now())
             case "in_flight":
                 return pending.filter(locked_until__gte=Now())
             case "scheduled":
-                return pending.filter(unleased, run_at__gt=Now())
+                return pending.filter(unleased, unexpired, run_at__gt=Now())
             case "retrying":
                 return pending.exclude(last_error="")
         return queryset
@@ -94,7 +95,9 @@ class OutboxMessageAdmin(OutboxAdminBase):
         skipped = queryset.count() - count
         text = f"Requeued {count} dead message(s)."
         if skipped:
-            text += f" Skipped {skipped} that were not dead."
+            expired = queryset.filter(status=Status.DEAD, expires_at__lte=Now()).exists()
+            reason = "not dead or had expired" if expired else "not dead"
+            text += f" Skipped {skipped} that were {reason}."
         self.message_user(request, text, messages.SUCCESS if count else messages.WARNING)
 
     @admin.action(description="Cancel selected pending or dead messages", permissions=["requeue"])

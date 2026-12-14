@@ -85,6 +85,7 @@ class Worker:
         if unknown := sorted(set(self.only.destinations) - set(config.DESTINATIONS)):
             raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
         self.stop_event = stop_event or threading.Event()
+        self._next_expiry_sweep = 0.0
         self._waiter = make_waiter(
             self.alias, self.stop_event, notify=config.NOTIFY if notify is None else notify
         )
@@ -121,6 +122,7 @@ class Worker:
 
     def run_once(self) -> int:
         """Claim one batch and process it. Returns how many messages were run."""
+        self._sweep_expired()
         # Measured from before the claim, so our idea of the deadline is never
         # later than the database's.
         deadline = time.monotonic() + self.lease_seconds
@@ -138,8 +140,22 @@ class Worker:
             if self.stop_event.is_set() or deadline - time.monotonic() < self.lease_seconds / 2:
                 queries.release(self.alias, batch[index:], worker=self.name)
                 return index
+            # The deadline less a whole lease is when the batch was claimed.
+            waited = time.monotonic() - (deadline - self.lease_seconds)
+            if claim.expires_in is not None and claim.expires_in <= waited:
+                queries.release(self.alias, [claim], worker=self.name)
+                continue  # the next sweep cancels it
             self.process(claim)
         return len(batch)
+
+    def _sweep_expired(self) -> None:
+        # Claims already skip expired rows; this only records them as cancelled,
+        # so once per poll interval is plenty.
+        if time.monotonic() < self._next_expiry_sweep:
+            return
+        self._next_expiry_sweep = time.monotonic() + self.poll_interval
+        if count := queries.expire(self.alias):
+            logger.info("Cancelled %d expired message(s)", count)
 
     def process(self, claim: Claim) -> None:
         started = time.monotonic()

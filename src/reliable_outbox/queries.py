@@ -30,6 +30,8 @@ class Claim:
     destination: str
     backoff: str
     envelope: Envelope
+    expires_in: float | None = None
+    """Seconds left, by the database clock, when the message was claimed."""
 
 
 # A keyed message is claimable only while no older message with the same key
@@ -44,10 +46,13 @@ WITH claimable AS (
     FROM {table} AS m
     WHERE m.status = 'pending'
       AND m.run_at <= now()
+      AND (m.expires_at IS NULL OR m.expires_at > now())
       AND (m.locked_until IS NULL OR m.locked_until < now()){filters}
       AND (m.key IS NULL OR NOT EXISTS (
             SELECT 1 FROM {table} AS e
             WHERE e.key = m.key AND e.id < m.id AND e.status IN ({blocking})
+              -- An expired message holds its key only while it is still running.
+              AND (e.expires_at IS NULL OR e.expires_at > now() OR e.locked_until >= now())
       ))
     ORDER BY m.priority DESC, m.id
     LIMIT %(limit)s
@@ -60,7 +65,8 @@ SET locked_until = now() + make_interval(secs => %(lease)s),
 FROM claimable
 WHERE u.id = claimable.id
 RETURNING u.id, u.attempts, u.kind, u.destination, u.backoff, u.message_id, u.name,
-          u.payload::text, u.headers::text, u.key, u.max_attempts, u.created_at, u.priority
+          u.payload::text, u.headers::text, u.key, u.max_attempts, u.created_at, u.priority,
+          extract(epoch FROM u.expires_at - now())::float8
 """
 
 # Literal status lists, not parameters, so the planner can match the partial
@@ -154,6 +160,7 @@ def claim(
             kind=row[2],
             destination=row[3],
             backoff=row[4],
+            expires_in=row[13],
             envelope=Envelope(
                 message_id=row[5],
                 kind=row[2],
@@ -192,6 +199,27 @@ def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
             _fence(claim, worker),
         )
         return bool(cursor.rowcount == 1)
+
+
+def expire(alias: str, *, limit: int = 1000) -> int:
+    """Cancel pending messages past ``expires_at`` that nobody is running."""
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {TABLE}
+            SET status = 'cancelled', completed_at = now(), locked_until = NULL,
+                locked_by = '', cancelled_by = 'expiry', cancel_reason = 'expired'
+            WHERE id IN (
+                SELECT id FROM {TABLE}
+                WHERE status = 'pending' AND expires_at <= now()
+                  AND (locked_until IS NULL OR locked_until < now())
+                LIMIT %(limit)s
+                FOR UPDATE SKIP LOCKED
+            )
+            """,
+            {"limit": limit},
+        )
+        return int(cursor.rowcount)
 
 
 def extend_lease(

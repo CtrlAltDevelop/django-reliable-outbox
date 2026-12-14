@@ -112,7 +112,7 @@ backoff, dead-lettering and requeue, webhook signatures, inbox dedup.
 |---|---|---|
 | **Delivery** | **At least once. Not exactly once.** | A committed message is delivered until it succeeds or runs out of attempts. It can be delivered **more than once**: if a worker dies after the destination accepted the message but before the acknowledgement commits, or its lease expires mid-run, the message goes out again. Consumers must be idempotent; see the [inbox](#inbox-deduplicating-on-the-consumer-side). |
 | Rolled-back transaction publishes nothing | Yes | The row is part of your transaction. Savepoints too: a rolled-back `atomic()` block drops only its own messages. |
-| Nothing lost once committed | Yes | Unless an operator cancels it. The row is durable when `COMMIT` returns. A crashed worker's messages come back when its lease expires. |
+| Nothing lost once committed | Yes | Unless an operator cancels it or its `expires_at` passes. The row is durable when `COMMIT` returns. A crashed worker's messages come back when its lease expires. |
 | DB writes of local handlers and jobs happen once | Yes | Handlers and jobs run in the same transaction as the fenced acknowledgement. A failed or superseded run rolls back its writes. Covers the outbox's own database only. |
 | External side effects happen once | **No** | An email sent or an HTTP call made before a crash is made again. Use idempotency keys (`envelope.message_id`) or the inbox. |
 | Two workers never run one message at the same time | While the lease is valid | `SKIP LOCKED` and leases prevent it. If a handler outlives `LEASE_SECONDS`, another worker may start it; the slower run's DB writes are then rolled back by the fence, but its external effects are not. Set the lease longer than your slowest handler, or have long ones call [`heartbeat()`](#long-running-work). |
@@ -136,6 +136,7 @@ publish(
     headers={"trace_id": "..."},
     max_attempts=20,            # default: RELIABLE_OUTBOX["MAX_ATTEMPTS"]
     priority=10,                # higher is claimed first (default 0)
+    expires_at=deadline,        # aware datetime; never delivered after it
 )                               # returns the message_id (UUID)
 ```
 
@@ -223,6 +224,15 @@ another worker has already taken the message over, `heartbeat()` raises
 no background heartbeat, so a hung handler still loses its lease. It needs the
 default `READ COMMITTED` isolation. In `async def` code, call
 `await sync_to_async(heartbeat)()`.
+
+### Expiry
+
+`expires_at` (on `publish` and `enqueue_with`) is for work that is worthless
+late. A message not delivered by then is never claimed again; a worker records
+it as `cancelled` with reason `expired`. It stops holding its `key` and
+`unique_key` at once, dead-lettered or not. A run already in progress finishes
+and keeps its key until then
+([ADR 0009](docs/adr/0009-message-expiry.md)).
 
 ### Failures
 
@@ -526,6 +536,7 @@ The decisions behind the guarantees are written up as ADRs in
 - [0006: explicit lease heartbeat](docs/adr/0006-explicit-lease-heartbeat.md)
 - [0007: `RetryLater` consumes an attempt](docs/adr/0007-retry-later-consumes-an-attempt.md)
 - [0008: cancelling keeps the row](docs/adr/0008-cancel-keeps-the-row.md)
+- [0009: message expiry](docs/adr/0009-message-expiry.md)
 
 ## Development
 

@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
   or the admin (ADR 0008). Migration `0007` adds the `cancelled` status and the
   `cancelled_by` / `cancel_reason` audit columns. `outbox_stats` counts
   cancelled rows and `outbox_cleanup --cancelled` removes them.
+- `expires_at` on `publish` and `enqueue_with`: an expired message is cancelled
+  instead of delivered and no longer holds its `key` or `unique_key` (ADR 0009).
+  Migrations `0008` and `0009` add the column and, `CONCURRENTLY`, its index.
+  Upgrade all workers before using it.
 
 ### Changed
 

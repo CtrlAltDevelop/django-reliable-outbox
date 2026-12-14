@@ -6,7 +6,7 @@ from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from reliable_outbox.conf import get_settings
 from reliable_outbox.models import OutboxMessage, Status
-from reliable_outbox.operations import requeue
+from reliable_outbox.operations import requeue, requeueable
 
 
 class Command(BaseCommand):
@@ -37,7 +37,7 @@ class Command(BaseCommand):
             dead = dead.filter(key=options["key"])
 
         if options["dry_run"]:
-            self.stdout.write(f"Would requeue {dead.count()} dead message(s).")
+            self.stdout.write(f"Would requeue {requeueable(dead).count()} dead message(s).")
             return
         count = requeue(dead, using=alias)
         self.stdout.write(self.style.SUCCESS(f"Requeued {count} dead message(s)."))

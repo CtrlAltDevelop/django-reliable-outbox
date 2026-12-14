@@ -17,10 +17,16 @@ from .models import InboxMessage, OutboxMessage, Status
 from .waiting import notify
 
 
+def requeueable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
+    """Dead rows that have not expired."""
+    unexpired = Q(expires_at__isnull=True) | Q(expires_at__gt=Now())
+    return rows.filter(unexpired, status=Status.DEAD)
+
+
 def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | None = None) -> int:
     """Give dead messages a fresh set of attempts, due immediately.
 
-    Only dead rows are touched, so requeueing a selection that also holds
+    Only dead rows that have not expired are touched, so requeueing a selection that also holds
     pending or delivered messages is safe. ``last_error`` is kept so the reason
     for the previous failure is still visible after the retry.
     """
@@ -29,7 +35,7 @@ def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | N
         rows = messages.using(alias)
     else:
         rows = OutboxMessage.objects.using(alias).filter(pk__in=list(messages))
-    count = rows.filter(status=Status.DEAD).update(
+    count = requeueable(rows).update(
         status=Status.PENDING,
         attempts=0,
         run_at=Now(),
@@ -105,7 +111,10 @@ class OutboxStats:
 def stats(*, using: str | None = None) -> OutboxStats:
     """A snapshot of the queue in one scan, cheap enough for a metrics scrape."""
     alias = using or get_settings().DATABASE
-    unleased = "(locked_until IS NULL OR locked_until < now())"
+    unleased = (
+        "(locked_until IS NULL OR locked_until < now()) "
+        "AND (expires_at IS NULL OR expires_at > now())"
+    )
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""

@@ -64,6 +64,9 @@ class OutboxMessage(models.Model):
     backoff = models.CharField(max_length=11)
 
     run_at = models.DateTimeField(db_default=Now(), help_text="Not claimed before this time.")
+    expires_at = models.DateTimeField(
+        null=True, blank=True, help_text="Never delivered after this time."
+    )
     locked_until = models.DateTimeField(null=True, blank=True)
     locked_by = models.CharField(max_length=100, blank=True)
 
@@ -99,6 +102,12 @@ class OutboxMessage(models.Model):
                 fields=["name", "-priority", "id"],
                 name="outbox_pending_name_idx",
                 condition=models.Q(status="pending"),
+            ),
+            # Finds rows to expire without scanning the backlog.
+            models.Index(
+                fields=["expires_at"],
+                name="outbox_pending_expiry_idx",
+                condition=models.Q(status="pending", expires_at__isnull=False),
             ),
             # Answers "is there an older unfinished message with this key?".
             models.Index(
