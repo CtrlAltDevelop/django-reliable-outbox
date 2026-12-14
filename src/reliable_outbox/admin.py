@@ -8,7 +8,7 @@ from django.db.models.functions import Now
 from django.http import HttpRequest
 
 from .models import InboxMessage, OutboxMessage, Status
-from .operations import requeue
+from .operations import cancel, requeue
 
 # ModelAdmin is generic only in django-stubs; at runtime it can't be subscripted.
 if TYPE_CHECKING:
@@ -67,7 +67,7 @@ class OutboxMessageAdmin(OutboxAdminBase):
     search_fields = ("=message_id", "name", "=key", "last_error")
     ordering = ("-id",)
     date_hierarchy = "created_at"
-    actions = ("requeue_selected",)
+    actions = ("requeue_selected", "cancel_selected")
     # Rows are written by publish() and the worker; editing them by hand would
     # sidestep the leases and fencing that keep delivery honest.
     readonly_fields = tuple(
@@ -95,6 +95,15 @@ class OutboxMessageAdmin(OutboxAdminBase):
         text = f"Requeued {count} dead message(s)."
         if skipped:
             text += f" Skipped {skipped} that were not dead."
+        self.message_user(request, text, messages.SUCCESS if count else messages.WARNING)
+
+    @admin.action(description="Cancel selected pending or dead messages", permissions=["requeue"])
+    def cancel_selected(self, request: HttpRequest, queryset: QuerySet[OutboxMessage]) -> None:
+        total = queryset.count()
+        count = cancel(queryset, by=request.user.get_username(), reason="Cancelled in the admin")
+        text = f"Cancelled {count} message(s)."
+        if total > count:
+            text += f" Skipped {total - count} that were running or already finished."
         self.message_user(request, text, messages.SUCCESS if count else messages.WARNING)
 
     def has_requeue_permission(self, request: HttpRequest) -> bool:

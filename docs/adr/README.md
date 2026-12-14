@@ -11,3 +11,4 @@ Short records of the decisions that shape the guarantees, and what each one cost
 | [0005](0005-notify-trigger-with-polling-fallback.md) | Wake workers with a NOTIFY trigger; keep polling underneath |
 | [0006](0006-explicit-lease-heartbeat.md) | Long runs extend their lease by calling `heartbeat()` |
 | [0007](0007-retry-later-consumes-an-attempt.md) | `RetryLater` and `Retry-After` consume an attempt, with a bounded delay |
+| [0008](0008-cancel-keeps-the-row.md) | Cancelling marks the row instead of deleting it, and skips leased messages |

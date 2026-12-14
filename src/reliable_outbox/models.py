@@ -11,6 +11,7 @@ class Status(models.TextChoices):
     PENDING = "pending", "Pending"
     DELIVERED = "delivered", "Delivered"
     DEAD = "dead", "Dead"
+    CANCELLED = "cancelled", "Cancelled"
 
 
 class Kind(models.TextChoices):
@@ -70,6 +71,10 @@ class OutboxMessage(models.Model):
     completed_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True)
     last_traceback = models.TextField(blank=True)
+    # The audit trail of a cancelled row; completed_at says when. db_default so
+    # a not-yet-upgraded app server can still insert during a rolling deploy.
+    cancelled_by = models.CharField(max_length=150, blank=True, default="", db_default="")
+    cancel_reason = models.TextField(blank=True, default="", db_default="")
 
     class Meta:
         verbose_name = "outbox message"

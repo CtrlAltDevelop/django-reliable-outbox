@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
 - `RetryLater(delay)` to choose a retry's time, and webhook `Retry-After`
   support. Both consume an attempt and are capped at `BACKOFF_MAX_SECONDS`
   (ADR 0007).
+- Cancel pending or dead messages with `operations.cancel()`, `outbox_cancel`
+  or the admin (ADR 0008). Migration `0007` adds the `cancelled` status and the
+  `cancelled_by` / `cancel_reason` audit columns. `outbox_stats` counts
+  cancelled rows and `outbox_cleanup --cancelled` removes them.
 
 ### Changed
 
