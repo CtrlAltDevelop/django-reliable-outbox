@@ -89,6 +89,12 @@ class OutboxMessage(models.Model):
                 name="outbox_pending_prio_idx",
                 condition=models.Q(status="pending"),
             ),
+            # Lets a worker filtering on --name skip the rest of the backlog.
+            models.Index(
+                fields=["name", "-priority", "id"],
+                name="outbox_pending_name_idx",
+                condition=models.Q(status="pending"),
+            ),
             # Answers "is there an older unfinished message with this key?".
             models.Index(
                 fields=["key", "id"],

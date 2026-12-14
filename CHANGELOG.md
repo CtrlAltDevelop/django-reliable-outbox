@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
 - `heartbeat()` extends the lease of the running message, so long handlers and
   jobs need not inflate `LEASE_SECONDS` (ADR 0006). Raises `LeaseLost` if the
   message was already taken over.
+- `outbox_worker --name`, `--destination` and `--exclude` (and the matching
+  `Worker` arguments) for dedicated workers. Migration `0006` adds an index on
+  `(name, priority, id)` for pending rows, built `CONCURRENTLY`.
 
 ### Changed
 

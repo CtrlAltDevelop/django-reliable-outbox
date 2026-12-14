@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 
 from django.db import Error, connections, transaction
 from django.utils import timezone
@@ -23,7 +24,7 @@ from .exceptions import LeaseLost, PermanentError
 from .jobs import UnknownJob, get_job
 from .leases import Delivery, current_delivery
 from .models import Kind
-from .queries import Claim
+from .queries import Claim, ClaimFilter
 from .signals import message_dead_lettered, message_delivered, message_failed
 from .timeouts import deadline
 from .waiting import make_waiter
@@ -66,6 +67,9 @@ class Worker:
         poll_interval: float | None = None,
         notify: bool | None = None,
         stop_event: threading.Event | None = None,
+        names: Iterable[str] | None = None,
+        destinations: Iterable[str] | None = None,
+        exclude: Iterable[str] | None = None,
     ) -> None:
         config = get_settings()
         self.name = name or default_worker_name()
@@ -77,6 +81,9 @@ class Worker:
             raise ValueError(f"Worker name must be at most {_NAME_LIMIT} characters.")
         if self.batch_size < 1 or self.lease_seconds <= 0 or self.poll_interval <= 0:
             raise ValueError("batch_size, lease_seconds and poll_interval must be positive.")
+        self.only = ClaimFilter(tuple(names or ()), tuple(destinations or ()), tuple(exclude or ()))
+        if unknown := sorted(set(self.only.destinations) - set(config.DESTINATIONS)):
+            raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
         self.stop_event = stop_event or threading.Event()
         self._waiter = make_waiter(
             self.alias, self.stop_event, notify=config.NOTIFY if notify is None else notify
@@ -123,6 +130,7 @@ class Worker:
             limit=self.batch_size,
             lease_seconds=self.lease_seconds,
             block_on_dead=self._block_on_dead,
+            only=self.only,
         )
         for index, claim in enumerate(batch):
             # Don't start a message on a lease that is about to lapse: another

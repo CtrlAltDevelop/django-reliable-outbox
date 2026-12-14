@@ -329,6 +329,19 @@ a worker finishes the message in hand, returns the unstarted rest of its batch
 to the queue and exits. A second signal stops it immediately; the leases of
 anything in flight then expire and those messages are retried.
 
+Dedicated workers take a slice of the queue (each option is repeatable):
+
+```bash
+python manage.py outbox_worker --name "reports.*"      # event types or job names; * and ?
+python manage.py outbox_worker --exclude "reports.*"   # everything else
+python manage.py outbox_worker --destination partner   # events only; jobs have no destination
+```
+
+Make sure every message is accepted by some worker: one that none takes waits
+forever, and holds later messages of its `key` whichever worker they match.
+Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
+past the messages they skip.
+
 ### Operations
 
 ```bash

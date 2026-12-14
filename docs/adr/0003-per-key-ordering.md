@@ -65,3 +65,7 @@ order. Publish after taking the lock.
   backlog drains at one message per claim round trip.
 - The ordering test runs 8 workers over 40 interleaved keys with injected
   first-attempt failures and checks every key's sequence.
+- Worker filters (`--name`, `--destination`, `--exclude`) only choose among
+  claimable heads. An older message that no running worker accepts holds its
+  key, so messages sharing a key should be served by the same set of workers,
+  and every message needs at least one worker that takes it.
