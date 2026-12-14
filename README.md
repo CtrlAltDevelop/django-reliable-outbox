@@ -422,7 +422,7 @@ that roll back a superseded run, event destinations, or an inbox.
 
 **This library** is narrower on purpose: it makes "this happened, so that must
 happen" reliable, with the guarantees above. It doesn't do result backends,
-task chaining, rate limiting, cron schedules, priorities or named queues. Its
+task chaining, rate limiting, cron schedules or named queues. Its
 throughput is bounded by PostgreSQL commits: plenty for domain events and
 follow-up jobs, too little for a firehose. The closest relative is
 [procrastinate](https://github.com/procrastinate-org/procrastinate), a
