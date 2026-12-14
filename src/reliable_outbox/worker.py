@@ -20,7 +20,7 @@ from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
-from .exceptions import LeaseLost, PermanentError
+from .exceptions import LeaseLost, PermanentError, RetryLater
 from .jobs import UnknownJob, get_job
 from .leases import Delivery, current_delivery
 from .models import Kind
@@ -207,13 +207,16 @@ class Worker:
             outcome = "dead-lettered"
             retry_in = None
         else:
-            delay = retry_delay(
-                claim.backoff,
-                claim.attempts,
-                base=self._backoff_base,
-                cap=self._backoff_cap,
-                rng=self._rng,
-            )
+            if isinstance(exc, RetryLater):
+                delay = min(exc.delay, self._backoff_cap)
+            else:
+                delay = retry_delay(
+                    claim.backoff,
+                    claim.attempts,
+                    base=self._backoff_base,
+                    cap=self._backoff_cap,
+                    rng=self._rng,
+                )
             recorded = queries.schedule_retry(
                 self.alias, claim, worker=self.name, delay=delay, error=error, traceback=trace
             )

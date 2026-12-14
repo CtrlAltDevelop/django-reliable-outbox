@@ -13,6 +13,7 @@ _EXPORTS = {
     "Envelope": "reliable_outbox.envelope",
     "LeaseLost": "reliable_outbox.exceptions",
     "PermanentError": "reliable_outbox.exceptions",
+    "RetryLater": "reliable_outbox.exceptions",
     "handler": "reliable_outbox.handlers",
     "heartbeat": "reliable_outbox.leases",
     "job": "reliable_outbox.jobs",
@@ -23,6 +24,7 @@ __all__ = [
     "Envelope",
     "LeaseLost",
     "PermanentError",
+    "RetryLater",
     "__version__",
     "handler",
     "heartbeat",
@@ -34,7 +36,7 @@ __all__ = [
 if TYPE_CHECKING:
     from . import inbox
     from .envelope import Envelope
-    from .exceptions import LeaseLost, PermanentError
+    from .exceptions import LeaseLost, PermanentError, RetryLater
     from .handlers import handler
     from .jobs import job
     from .leases import heartbeat

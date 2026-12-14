@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
 - `outbox_worker --name`, `--destination` and `--exclude` (and the matching
   `Worker` arguments) for dedicated workers. Migration `0006` adds an index on
   `(name, priority, id)` for pending rows, built `CONCURRENTLY`.
+- `RetryLater(delay)` to choose a retry's time, and webhook `Retry-After`
+  support. Both consume an attempt and are capped at `BACKOFF_MAX_SECONDS`
+  (ADR 0007).
 
 ### Changed
 

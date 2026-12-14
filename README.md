@@ -243,6 +243,20 @@ python manage.py outbox_requeue --all
 
 or with the admin's *Requeue selected dead messages* action.
 
+To pick the retry time yourself, raise `RetryLater`:
+
+```python
+from reliable_outbox import RetryLater
+
+raise RetryLater(timedelta(minutes=2))   # or seconds
+```
+
+It is retried even if the job's `retry_on` / `dont_retry_on` would say
+otherwise, its run rolls back like any failure, and it **consumes an attempt**,
+so a message cannot defer itself forever
+([ADR 0007](docs/adr/0007-retry-later-consumes-an-attempt.md)). The delay is
+capped at `BACKOFF_MAX_SECONDS`.
+
 ### Destinations
 
 Events go to the `default` destination unless `ROUTES` says otherwise. Jobs
@@ -287,7 +301,10 @@ if not verify_signature(request.body, request.headers["X-Outbox-Signature"], SEC
 ```
 
 A 2xx response acknowledges. 408, 425, 429, 5xx and network errors are
-retried; any other 4xx is treated as permanent.
+retried; any other 4xx is treated as permanent. A `Retry-After` header
+(seconds or an HTTP date) on a retried response sets the next attempt's time,
+capped at `BACKOFF_MAX_SECONDS`; it replaces the backoff, and the attempt still
+counts.
 
 If a destination is down for an hour, nothing is lost: its messages fail,
 back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
@@ -485,6 +502,7 @@ The decisions behind the guarantees are written up as ADRs in
 - [0004: at-least-once, and the inbox](docs/adr/0004-at-least-once-and-inbox.md)
 - [0005: NOTIFY trigger with polling fallback](docs/adr/0005-notify-trigger-with-polling-fallback.md)
 - [0006: explicit lease heartbeat](docs/adr/0006-explicit-lease-heartbeat.md)
+- [0007: `RetryLater` consumes an attempt](docs/adr/0007-retry-later-consumes-an-attempt.md)
 
 ## Development
 

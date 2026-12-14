@@ -18,7 +18,7 @@ from asgiref.sync import iscoroutinefunction
 
 from .awaiting import resolve
 from .conf import BACKOFF_STRATEGIES, Backoff, OnConflict, check_priority
-from .exceptions import JobTimeout, PermanentError
+from .exceptions import JobTimeout, PermanentError, RetryLater
 
 
 class UnknownJob(LookupError):
@@ -75,14 +75,15 @@ class Job[**P, R]:
     def is_permanent(self, exc: BaseException) -> bool:
         """True when retrying ``exc`` cannot help, so the message goes straight to dead.
 
-        ``PermanentError`` and ``dont_retry_on`` always win; ``JobTimeout`` is
-        always retried; otherwise, if ``retry_on`` is set, anything outside it
+        ``PermanentError`` and ``dont_retry_on`` always win; ``JobTimeout`` and
+        ``RetryLater`` are always retried; otherwise, if ``retry_on`` is set, anything
+        outside it
         is permanent too.
         """
         if isinstance(exc, (PermanentError, *self.dont_retry_on)):
             return True
-        if isinstance(exc, JobTimeout):
-            return False  # a timeout is an outage, whatever retry_on lists
+        if isinstance(exc, (JobTimeout, RetryLater)):
+            return False  # an outage, or an explicit ask, whatever retry_on lists
         return bool(self.retry_on) and not isinstance(exc, self.retry_on)
 
     def __repr__(self) -> str:

@@ -1,3 +1,7 @@
+import math
+from datetime import timedelta
+
+
 class PermanentError(Exception):
     """Raise from a handler or job when retrying cannot help.
 
@@ -14,3 +18,19 @@ class LeaseLost(Exception):
 
 class JobTimeout(TimeoutError):
     """A job ran past its ``timeout``. Retried like any other failure."""
+
+
+class RetryLater(Exception):
+    """Raise from a handler or job to choose when the next attempt happens.
+
+    ``delay`` is a ``timedelta`` or seconds, capped at ``BACKOFF_MAX_SECONDS``.
+    The run counts as an attempt and its database writes roll back, so the
+    message is dead-lettered once ``max_attempts`` is used up.
+    """
+
+    def __init__(self, delay: timedelta | float, message: str = "") -> None:
+        seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
+        if math.isnan(seconds) or seconds < 0:
+            raise ValueError(f"delay must not be negative, got {delay!r}.")
+        self.delay = seconds
+        super().__init__(message or f"retry in {seconds:g}s")
