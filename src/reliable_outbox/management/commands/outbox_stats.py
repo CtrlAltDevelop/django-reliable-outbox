@@ -4,9 +4,12 @@ import dataclasses
 import json
 from typing import Any
 
-from django.core.management.base import BaseCommand, CommandParser
+from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from reliable_outbox.operations import stats
+
+# Distinct from 1, so a monitor can tell "unhealthy" from "the check failed".
+_BREACHED = 2
 
 
 class Command(BaseCommand):
@@ -14,11 +17,35 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument("--json", action="store_true", help="Machine-readable output.")
+        parser.add_argument(
+            "--max-lag",
+            type=float,
+            metavar="SECONDS",
+            help="Exit 2 if the oldest ready message has waited longer.",
+        )
+        parser.add_argument(
+            "--max-dead", type=int, metavar="N", help="Exit 2 if more messages are dead."
+        )
         parser.add_argument("--database", help="Database alias holding the outbox table.")
 
     def handle(self, *args: Any, **options: Any) -> None:
-        snapshot = dataclasses.asdict(stats(using=options["database"]))
-        if options["json"]:
+        max_lag, max_dead = options["max_lag"], options["max_dead"]
+        if (max_lag is not None and max_lag < 0) or (max_dead is not None and max_dead < 0):
+            raise CommandError("--max-lag and --max-dead must not be negative.")
+        current = stats(using=options["database"])
+        self._print(dataclasses.asdict(current), as_json=options["json"])
+
+        breaches = []
+        lag = current.oldest_ready_seconds
+        if max_lag is not None and lag is not None and lag > max_lag:
+            breaches.append(f"lag {lag:.1f}s exceeds {max_lag:g}s")
+        if max_dead is not None and current.dead > max_dead:
+            breaches.append(f"{current.dead} dead messages exceed {max_dead}")
+        if breaches:
+            raise CommandError("; ".join(breaches), returncode=_BREACHED)
+
+    def _print(self, snapshot: dict[str, Any], *, as_json: bool) -> None:
+        if as_json:
             self.stdout.write(json.dumps(snapshot))
             return
         for name, value in snapshot.items():

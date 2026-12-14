@@ -428,6 +428,7 @@ It does not exercise retries or leases.
 
 ```bash
 python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retrying, dead, lag
+python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
 python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
 ```

@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
   the same `unique_key` behaviour as single calls.
 - `reliable_outbox.testing.capture_messages()`: capture the messages a block
   sends and run the jobs and local events in-process.
+- `outbox_stats --max-lag` and `--max-dead`, exiting with status 2 when
+  exceeded.
 
 ### Changed
 
