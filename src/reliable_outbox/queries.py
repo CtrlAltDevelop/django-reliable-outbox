@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass
 
 from django.db import connections
+from django.db.backends.base.base import BaseDatabaseWrapper
 
 from .envelope import Envelope
 from .models import OutboxMessage
@@ -128,6 +129,22 @@ def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
             WHERE {_FENCE}
             """,
             _fence(claim, worker),
+        )
+        return bool(cursor.rowcount == 1)
+
+
+def extend_lease(
+    connection: BaseDatabaseWrapper, claim: Claim, *, worker: str, seconds: float
+) -> bool:
+    """Push ``locked_until`` out, on a connection outside the handler's transaction."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {TABLE}
+            SET locked_until = now() + make_interval(secs => %(lease)s)
+            WHERE {_FENCE}
+            """,
+            {"lease": seconds, **_fence(claim, worker)},
         )
         return bool(cursor.rowcount == 1)
 

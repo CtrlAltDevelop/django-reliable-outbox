@@ -19,8 +19,9 @@ from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
-from .exceptions import PermanentError
+from .exceptions import LeaseLost, PermanentError
 from .jobs import UnknownJob, get_job
+from .leases import Delivery, current_delivery
 from .models import Kind
 from .queries import Claim
 from .signals import message_dead_lettered, message_delivered, message_failed
@@ -41,10 +42,6 @@ def _warn_timeout_beyond_lease(name: str, timeout: float, lease: float) -> None:
         timeout,
         lease,
     )
-
-
-class LeaseLost(Exception):
-    """Our lease expired and another worker re-claimed the message mid-run."""
 
 
 def default_worker_name(index: int = 0) -> str:
@@ -139,6 +136,7 @@ class Worker:
     def process(self, claim: Claim) -> None:
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
+        token = current_delivery.set(Delivery(self.alias, claim, self.name, self.lease_seconds))
         try:
             # The handler's own writes and the acknowledgement share one
             # transaction: either both commit or neither does.
@@ -165,6 +163,8 @@ class Worker:
                 duration=time.monotonic() - started,
                 queued_for=max(queued_for, 0.0),
             )
+        finally:
+            current_delivery.reset(token)
 
     def _dispatch(self, claim: Claim) -> None:
         if claim.kind == Kind.JOB:

@@ -9,3 +9,4 @@ Short records of the decisions that shape the guarantees, and what each one cost
 | [0003](0003-per-key-ordering.md) | Per-key ordering by claiming only the head of each key |
 | [0004](0004-at-least-once-and-inbox.md) | At-least-once delivery, and an inbox for effectively-once effects |
 | [0005](0005-notify-trigger-with-polling-fallback.md) | Wake workers with a NOTIFY trigger; keep polling underneath |
+| [0006](0006-explicit-lease-heartbeat.md) | Long runs extend their lease by calling `heartbeat()` |

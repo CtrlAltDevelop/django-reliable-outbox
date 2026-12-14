@@ -115,7 +115,7 @@ backoff, dead-lettering and requeue, webhook signatures, inbox dedup.
 | Nothing lost once committed | Yes | The row is durable when `COMMIT` returns. A crashed worker's messages come back when its lease expires. |
 | DB writes of local handlers and jobs happen once | Yes | Handlers and jobs run in the same transaction as the fenced acknowledgement. A failed or superseded run rolls back its writes. Covers the outbox's own database only. |
 | External side effects happen once | **No** | An email sent or an HTTP call made before a crash is made again. Use idempotency keys (`envelope.message_id`) or the inbox. |
-| Two workers never run one message at the same time | While the lease is valid | `SKIP LOCKED` and leases prevent it. If a handler outlives `LEASE_SECONDS`, another worker may start it; the slower run's DB writes are then rolled back by the fence, but its external effects are not. Set the lease longer than your slowest handler. |
+| Two workers never run one message at the same time | While the lease is valid | `SKIP LOCKED` and leases prevent it. If a handler outlives `LEASE_SECONDS`, another worker may start it; the slower run's DB writes are then rolled back by the fence, but its external effects are not. Set the lease longer than your slowest handler, or have long ones call [`heartbeat()`](#long-running-work). |
 | Per-key order | Yes, for messages sharing a `key` | One at a time, in insertion (`id`) order, across all workers, through retries. Different keys and unkeyed messages run in parallel. Concurrent transactions publishing the same key are ordered by id, not by commit; serialise them with a row lock on the aggregate if that matters ([ADR 0003](docs/adr/0003-per-key-ordering.md)). |
 | A failed message doesn't block its key forever | Configurable | Retries always hold the key. A dead-lettered head holds it until requeued with `BLOCK_KEY_ON_DEAD_LETTER=True` (default), or lets later messages pass with `False`. |
 | Global order across keys | No | Roughly FIFO by id, not guaranteed. |
@@ -202,6 +202,27 @@ default `thread_sensitive=True`) uses the worker's connection, so the writes
 commit or roll back with the acknowledgement like synchronous ones. Work moved
 to another thread (`thread_sensitive=False`) or left running in an un-awaited
 task is outside that guarantee. `inbox.idempotent` works on async handlers.
+
+### Long-running work
+
+A handler or job that may outlive `LEASE_SECONDS` extends its own lease:
+
+```python
+from reliable_outbox import heartbeat
+
+@job(name="reports.build")
+def build_report(report_id: int) -> None:
+    for chunk in chunks(report_id):
+        render(chunk)
+        heartbeat()          # leased for another LEASE_SECONDS; heartbeat(600) for longer
+```
+
+The extension is committed at once over a separate, short-lived connection. If
+another worker has already taken the message over, `heartbeat()` raises
+`LeaseLost`; let it propagate and this run's database writes roll back. There is
+no background heartbeat, so a hung handler still loses its lease. It needs the
+default `READ COMMITTED` isolation. In `async def` code, call
+`await sync_to_async(heartbeat)()`.
 
 ### Failures
 
@@ -362,7 +383,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `DATABASE` | `"default"` | Alias holding the outbox table. Must be the database your business data is in, or `publish` stops being atomic with it. |
 | `REQUIRE_TRANSACTION` | `False` | Raise `NotInTransaction` when publishing or enqueueing in autocommit mode. |
 | `BATCH_SIZE` | `10` | Messages claimed per round trip. |
-| `LEASE_SECONDS` | `60` | How long a claim is exclusive. Must exceed your slowest handler. Also the recovery delay after a worker crash. |
+| `LEASE_SECONDS` | `60` | How long a claim is exclusive. Must exceed your slowest handler, or its gap between `heartbeat()` calls. Also the recovery delay after a worker crash. |
 | `POLL_INTERVAL` | `1.0` | Longest an idle worker sleeps: the latency bound when NOTIFY is off or a notification is lost, and how late a retry or scheduled message may start. |
 | `NOTIFY` | `True` | LISTEN for inserts (needs psycopg 3; otherwise polls, with a warning). |
 | `MAX_ATTEMPTS` | `10` | Attempts for events. Jobs use `retries + 1`. |
@@ -450,6 +471,7 @@ The decisions behind the guarantees are written up as ADRs in
 - [0003: per-key ordering](docs/adr/0003-per-key-ordering.md)
 - [0004: at-least-once, and the inbox](docs/adr/0004-at-least-once-and-inbox.md)
 - [0005: NOTIFY trigger with polling fallback](docs/adr/0005-notify-trigger-with-polling-fallback.md)
+- [0006: explicit lease heartbeat](docs/adr/0006-explicit-lease-heartbeat.md)
 
 ## Development
 

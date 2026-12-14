@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `heartbeat()` extends the lease of the running message, so long handlers and
+  jobs need not inflate `LEASE_SECONDS` (ADR 0006). Raises `LeaseLost` if the
+  message was already taken over.
+
 ### Changed
 
 - Python 3.12 and newer is supported again (0.2.x required 3.15).
