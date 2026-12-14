@@ -31,6 +31,8 @@ All notable changes to this project are documented here. The format follows
   sends and run the jobs and local events in-process.
 - `outbox_stats --max-lag` and `--max-dead`, exiting with status 2 when
   exceeded.
+- `TRACING` setting: OpenTelemetry context is carried in message headers and
+  each run is a consumer span in the publisher's trace (`opentelemetry` extra).
 
 ### Changed
 

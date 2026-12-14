@@ -407,6 +407,18 @@ forever, and holds later messages of its `key` whichever worker they match.
 Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
 past the messages they skip.
 
+### Tracing
+
+```python
+RELIABLE_OUTBOX = {"TRACING": True}   # needs the [opentelemetry] extra
+```
+
+With it on in both the publishing and the worker processes, `publish` and
+`enqueue` store the current trace context in the message headers, and each run
+is a `CONSUMER` span named `outbox.process <name>`, a child of the span that
+published it. Configure your `TracerProvider` as usual. The headers travel to
+external destinations too, including any `baggage`: keep secrets out of it.
+
 ### Testing your code
 
 ```python
@@ -489,6 +501,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `BLOCK_KEY_ON_DEAD_LETTER` | `True` | Whether a dead message holds back later messages of its key. |
 | `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
+| `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 

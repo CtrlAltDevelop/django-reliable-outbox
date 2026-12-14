@@ -21,6 +21,7 @@ from django.db.models.functions import Now
 
 from .conf import ON_CONFLICT_CHOICES, Backoff, OnConflict, check_priority, get_settings
 from .models import Kind, OutboxMessage, Status
+from .tracing import inject_headers
 
 
 class NotInTransaction(RuntimeError):
@@ -139,7 +140,7 @@ def _row(
         "kind": kind,
         "name": name,
         "payload": payload,
-        "headers": dict(headers or {}),
+        "headers": inject_headers(headers or {}),
         "key": key,
         "destination": destination,
         "max_attempts": max_attempts,

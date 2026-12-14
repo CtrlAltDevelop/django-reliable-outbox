@@ -27,6 +27,7 @@ from .models import Kind
 from .queries import Claim, ClaimFilter
 from .signals import message_dead_lettered, message_delivered, message_failed
 from .timeouts import deadline
+from .tracing import delivery_span
 from .waiting import make_waiter
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ class Worker:
         try:
             # The handler's own writes and the acknowledgement share one
             # transaction: either both commit or neither does.
-            with transaction.atomic(using=self.alias):
+            with delivery_span(claim.envelope), transaction.atomic(using=self.alias):
                 self._dispatch(claim)
                 if not queries.mark_delivered(self.alias, claim, worker=self.name):
                     raise LeaseLost
