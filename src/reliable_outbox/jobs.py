@@ -114,26 +114,66 @@ class Job[**P, R]:
         and does nothing; with ``on_conflict="replace"`` it instead swaps in the
         new arguments and schedule, unless the first is already running.
         """
-        from .models import Kind  # noqa: PLC0415 - models load after app registry
         from .publishing import write_message  # noqa: PLC0415
 
-        return write_message(
-            kind=Kind.JOB,
-            name=self.name,
-            payload={"args": list(args), "kwargs": dict(kwargs or {})},
+        message = self._message(
+            args=args,
+            kwargs=kwargs,
             key=key,
-            destination="",
-            headers=None,
             run_at=run_at,
             delay=delay,
-            max_attempts=self.max_attempts,
-            backoff=self.backoff,
-            priority=self.priority if priority is None else priority,
+            priority=priority,
             unique_key=unique_key,
             on_conflict=on_conflict,
             expires_at=expires_at,
-            using=using,
         )
+        return write_message(**message, using=using)
+
+    def enqueue_many(
+        self, calls: Iterable[Mapping[str, Any]], *, using: str | None = None
+    ) -> list[uuid.UUID]:
+        """Enqueue many runs in one go: all are written or none.
+
+        Each item holds ``enqueue_with``'s arguments except ``using``, e.g.
+        ``{"args": [1], "unique_key": "a"}``. ``unique_key`` behaves exactly as
+        for calls made one after another, including between items. Returns a
+        ``message_id`` per item, in order.
+        """
+        from .publishing import write_many  # noqa: PLC0415
+
+        return write_many([self._message(**call) for call in calls], using=using)
+
+    def _message(
+        self,
+        *,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        key: str | None = None,
+        run_at: datetime | None = None,
+        delay: timedelta | None = None,
+        priority: int | None = None,
+        unique_key: str | None = None,
+        on_conflict: OnConflict = "skip",
+        expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        from .models import Kind  # noqa: PLC0415 - models load after app registry
+
+        return {
+            "kind": Kind.JOB,
+            "name": self.name,
+            "payload": {"args": list(args), "kwargs": dict(kwargs or {})},
+            "key": key,
+            "destination": "",
+            "headers": None,
+            "run_at": run_at,
+            "delay": delay,
+            "max_attempts": self.max_attempts,
+            "backoff": self.backoff,
+            "priority": self.priority if priority is None else priority,
+            "unique_key": unique_key,
+            "on_conflict": on_conflict,
+            "expires_at": expires_at,
+        }
 
     def run(self, payload: Mapping[str, Any]) -> Any:
         """Invoke the function with the arguments stored by ``enqueue``.

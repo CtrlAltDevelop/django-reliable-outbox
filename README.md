@@ -145,6 +145,22 @@ insert is its own transaction and commits immediately, like any other write.
 Set `REQUIRE_TRANSACTION = True` to make that an error, which catches the "I
 thought this was in the transaction" bug.
 
+To write many at once, in one `INSERT` and all or nothing:
+
+```python
+publish_many(
+    {"event_type": "order.shipped", "payload": {"id": o.id}, "key": f"order-{o.id}"}
+    for o in orders
+)
+charge.enqueue_many([{"args": [i], "unique_key": str(i)} for i in invoice_ids])
+```
+
+Items take the same arguments as `publish` and `enqueue_with` (except `using`).
+Ids are returned in order, and that is the per-key order. `unique_key` behaves
+as for one call after another; each such item costs its own round trips, and two
+transactions bulk-enqueueing the same unique keys in opposite order can
+deadlock (PostgreSQL aborts one).
+
 ### Jobs
 
 ```python
