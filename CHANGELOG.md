@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `reliable_outbox.__version__` reported 0.2.0; it now matches the package version.
+
 ### Changed
 
 - Python 3.12 and newer is supported again (0.2.x required 3.15).
