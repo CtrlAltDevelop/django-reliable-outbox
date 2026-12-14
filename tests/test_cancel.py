@@ -163,3 +163,10 @@ def test_admin_action() -> None:
 
     assert b"Cancelled 1 message(s). Skipped 1" in response.content
     assert OutboxMessage.objects.get(status=Status.CANCELLED).cancelled_by == "root"
+
+
+def test_cancel_accepts_a_message_id_string_and_rejects_junk() -> None:
+    message_id = publish("test.record", {})
+    with pytest.raises(ValueError, match="UUID"):
+        cancel(["not-an-id"])
+    assert cancel([str(message_id)]) == 1

@@ -55,7 +55,7 @@ def cancellable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
 
 
 def cancel(
-    messages: QuerySet[OutboxMessage] | Iterable[int | UUID],
+    messages: QuerySet[OutboxMessage] | Iterable[int | UUID | str],
     *,
     reason: str = "",
     by: str = "",
@@ -73,10 +73,10 @@ def cancel(
         selected = everything.filter(pk__in=messages.using(alias).values_list("pk", flat=True))
     else:
         items = list(messages)
-        selected = everything.filter(
-            Q(pk__in=[i for i in items if isinstance(i, int)])
-            | Q(message_id__in=[i for i in items if isinstance(i, UUID)])
-        )
+        pks = [i for i in items if isinstance(i, int)]
+        # UUID() raises on anything else, so a typo cannot pass as "nothing to do".
+        uuids = [i if isinstance(i, UUID) else UUID(i) for i in items if not isinstance(i, int)]
+        selected = everything.filter(Q(pk__in=pks) | Q(message_id__in=uuids))
     # The conditions sit on the UPDATE itself, so PostgreSQL rechecks them
     # after waiting for a concurrent claim to commit.
     count = cancellable(selected).update(
