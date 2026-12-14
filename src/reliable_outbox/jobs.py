@@ -14,6 +14,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, overload
 
+from asgiref.sync import iscoroutinefunction
+
+from .awaiting import resolve
 from .conf import BACKOFF_STRATEGIES, Backoff, OnConflict, check_priority
 from .exceptions import JobTimeout, PermanentError
 
@@ -57,6 +60,10 @@ class Job[**P, R]:
         self.dont_retry_on = _exception_types("dont_retry_on", dont_retry_on)
         self.priority = check_priority(priority)
         functools.update_wrapper(self, fn)
+
+    @property
+    def is_async(self) -> bool:
+        return iscoroutinefunction(self.fn)
 
     @property
     def max_attempts(self) -> int:
@@ -125,9 +132,14 @@ class Job[**P, R]:
             using=using,
         )
 
-    def run(self, payload: Mapping[str, Any]) -> R:
-        """Invoke the function with the arguments stored by ``enqueue``."""
-        return self.fn(*payload.get("args", ()), **payload.get("kwargs", {}))
+    def run(self, payload: Mapping[str, Any]) -> Any:
+        """Invoke the function with the arguments stored by ``enqueue``.
+
+        An ``async def`` job is run to completion, its ``timeout`` enforced by
+        cancelling the coroutine.
+        """
+        result = self.fn(*payload.get("args", ()), **payload.get("kwargs", {}))
+        return resolve(result, timeout=self.timeout, label=f"Job {self.name}")
 
 
 def _exception_types(

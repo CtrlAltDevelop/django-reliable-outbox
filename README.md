@@ -194,6 +194,15 @@ schedule, unless a worker already has the first one leased, in which case that
 run goes ahead untouched and the repeat is dropped. The key is scoped to the
 job's name and frees up once the message is delivered or dead.
 
+### Async handlers and jobs
+
+Handlers, jobs and custom destinations may be `async def`; the worker runs them
+to completion with `asgiref`. Django's async ORM (and `sync_to_async`, with its
+default `thread_sensitive=True`) uses the worker's connection, so the writes
+commit or roll back with the acknowledgement like synchronous ones. Work moved
+to another thread (`thread_sensitive=False`) or left running in an un-awaited
+task is outside that guarantee. `inbox.idempotent` works on async handlers.
+
 ### Failures
 
 Any exception is a failed attempt, retried after

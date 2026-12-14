@@ -19,6 +19,7 @@ from uuid import UUID
 
 from django.db import connections, transaction
 
+from .awaiting import resolve
 from .conf import get_settings
 from .envelope import Envelope
 from .models import InboxMessage
@@ -58,7 +59,8 @@ def idempotent[R](
 ) -> Callable[[Callable[[Envelope], R]], Callable[[Envelope], R | None]]:
     """Wrap a handler so each ``message_id`` is processed at most once per ``consumer``.
 
-    Duplicates return None without calling the handler.
+    Duplicates return None without calling the handler. An ``async def`` handler
+    is run to completion, so the wrapper is called, not awaited.
     """
 
     def decorate(fn: Callable[[Envelope], R]) -> Callable[[Envelope], R | None]:
@@ -68,7 +70,9 @@ def idempotent[R](
             with transaction.atomic(using=alias):
                 if not claim(envelope.message_id, consumer=consumer, using=alias):
                     return None
-                return fn(envelope)
+                # An async handler must finish before this block closes.
+                result: R = resolve(fn(envelope))
+                return result
 
         return wrapper
 

@@ -15,6 +15,7 @@ from django.db import Error, connections, transaction
 from django.utils import timezone
 
 from . import queries
+from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
@@ -170,10 +171,13 @@ class Worker:
             entry = get_job(claim.envelope.name)
             if entry.timeout is not None and entry.timeout >= self.lease_seconds:
                 _warn_timeout_beyond_lease(entry.name, entry.timeout, self.lease_seconds)
-            with deadline(entry.timeout, label=f"Job {entry.name}"):
+            # SIGALRM cannot stop a coroutine; Job.run cancels those itself.
+            limit = None if entry.is_async else entry.timeout
+            with deadline(limit, label=f"Job {entry.name}"):
                 entry.run(claim.envelope.payload)
         else:
-            get_destination(claim.destination).deliver(claim.envelope)
+            destination = get_destination(claim.destination)
+            resolve(destination.deliver(claim.envelope))  # type: ignore[func-returns-value]
 
     @staticmethod
     def _is_permanent(claim: Claim, exc: Exception) -> bool:
