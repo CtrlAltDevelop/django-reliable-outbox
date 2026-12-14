@@ -27,6 +27,8 @@ All notable changes to this project are documented here. The format follows
   Upgrade all workers before using it.
 - `publish_many()` and `Job.enqueue_many()`: all-or-nothing bulk writes with
   the same `unique_key` behaviour as single calls.
+- `reliable_outbox.testing.capture_messages()`: capture the messages a block
+  sends and run the jobs and local events in-process.
 
 ### Changed
 

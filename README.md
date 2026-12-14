@@ -407,6 +407,23 @@ forever, and holds later messages of its `key` whichever worker they match.
 Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
 past the messages they skip.
 
+### Testing your code
+
+```python
+from reliable_outbox.testing import capture_messages
+
+def test_order(db):
+    with capture_messages() as outbox:
+        place_order(cart)
+    assert [m.name for m in outbox.messages] == ["order.created", "shop.jobs.send_receipt"]
+    outbox.run()                       # runs handlers and jobs here, raising what they raise
+```
+
+No worker or commit is needed, so it works in a plain `TestCase`. `run()`
+follows the worker's order, ignores delays, skips expired messages, includes
+messages sent by the ones it runs, and never sends to external destinations.
+It does not exercise retries or leases.
+
 ### Operations
 
 ```bash
