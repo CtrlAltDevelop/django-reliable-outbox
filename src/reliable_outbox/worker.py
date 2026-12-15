@@ -10,20 +10,24 @@ import socket
 import threading
 import time
 import traceback
+from collections.abc import Iterable
 
 from django.db import Error, connections, transaction
 from django.utils import timezone
 
 from . import queries
+from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
-from .exceptions import PermanentError
+from .exceptions import LeaseLost, PermanentError, RetryLater
 from .jobs import UnknownJob, get_job
+from .leases import Delivery, current_delivery
 from .models import Kind
-from .queries import Claim
+from .queries import Claim, ClaimFilter
 from .signals import message_dead_lettered, message_delivered, message_failed
 from .timeouts import deadline
+from .tracing import delivery_span
 from .waiting import make_waiter
 
 logger = logging.getLogger(__name__)
@@ -40,10 +44,6 @@ def _warn_timeout_beyond_lease(name: str, timeout: float, lease: float) -> None:
         timeout,
         lease,
     )
-
-
-class LeaseLost(Exception):
-    """Our lease expired and another worker re-claimed the message mid-run."""
 
 
 def default_worker_name(index: int = 0) -> str:
@@ -68,6 +68,9 @@ class Worker:
         poll_interval: float | None = None,
         notify: bool | None = None,
         stop_event: threading.Event | None = None,
+        names: Iterable[str] | None = None,
+        destinations: Iterable[str] | None = None,
+        exclude: Iterable[str] | None = None,
     ) -> None:
         config = get_settings()
         self.name = name or default_worker_name()
@@ -79,7 +82,11 @@ class Worker:
             raise ValueError(f"Worker name must be at most {_NAME_LIMIT} characters.")
         if self.batch_size < 1 or self.lease_seconds <= 0 or self.poll_interval <= 0:
             raise ValueError("batch_size, lease_seconds and poll_interval must be positive.")
+        self.only = ClaimFilter(tuple(names or ()), tuple(destinations or ()), tuple(exclude or ()))
+        if unknown := sorted(set(self.only.destinations) - set(config.DESTINATIONS)):
+            raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
         self.stop_event = stop_event or threading.Event()
+        self._next_expiry_sweep = 0.0
         self._waiter = make_waiter(
             self.alias, self.stop_event, notify=config.NOTIFY if notify is None else notify
         )
@@ -116,6 +123,7 @@ class Worker:
 
     def run_once(self) -> int:
         """Claim one batch and process it. Returns how many messages were run."""
+        self._sweep_expired()
         # Measured from before the claim, so our idea of the deadline is never
         # later than the database's.
         deadline = time.monotonic() + self.lease_seconds
@@ -125,6 +133,7 @@ class Worker:
             limit=self.batch_size,
             lease_seconds=self.lease_seconds,
             block_on_dead=self._block_on_dead,
+            only=self.only,
         )
         for index, claim in enumerate(batch):
             # Don't start a message on a lease that is about to lapse: another
@@ -132,16 +141,31 @@ class Worker:
             if self.stop_event.is_set() or deadline - time.monotonic() < self.lease_seconds / 2:
                 queries.release(self.alias, batch[index:], worker=self.name)
                 return index
+            # The deadline less a whole lease is when the batch was claimed.
+            waited = time.monotonic() - (deadline - self.lease_seconds)
+            if claim.expires_in is not None and claim.expires_in <= waited:
+                queries.release(self.alias, [claim], worker=self.name)
+                continue  # the next sweep cancels it
             self.process(claim)
         return len(batch)
+
+    def _sweep_expired(self) -> None:
+        # Claims already skip expired rows; this only records them as cancelled,
+        # so once per poll interval is plenty.
+        if time.monotonic() < self._next_expiry_sweep:
+            return
+        self._next_expiry_sweep = time.monotonic() + self.poll_interval
+        if count := queries.expire(self.alias):
+            logger.info("Cancelled %d expired message(s)", count)
 
     def process(self, claim: Claim) -> None:
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
+        token = current_delivery.set(Delivery(self.alias, claim, self.name, self.lease_seconds))
         try:
             # The handler's own writes and the acknowledgement share one
             # transaction: either both commit or neither does.
-            with transaction.atomic(using=self.alias):
+            with delivery_span(claim.envelope), transaction.atomic(using=self.alias):
                 self._dispatch(claim)
                 if not queries.mark_delivered(self.alias, claim, worker=self.name):
                     raise LeaseLost
@@ -164,16 +188,21 @@ class Worker:
                 duration=time.monotonic() - started,
                 queued_for=max(queued_for, 0.0),
             )
+        finally:
+            current_delivery.reset(token)
 
     def _dispatch(self, claim: Claim) -> None:
         if claim.kind == Kind.JOB:
             entry = get_job(claim.envelope.name)
             if entry.timeout is not None and entry.timeout >= self.lease_seconds:
                 _warn_timeout_beyond_lease(entry.name, entry.timeout, self.lease_seconds)
-            with deadline(entry.timeout, label=f"Job {entry.name}"):
+            # SIGALRM cannot stop a coroutine; Job.run cancels those itself.
+            limit = None if entry.is_async else entry.timeout
+            with deadline(limit, label=f"Job {entry.name}"):
                 entry.run(claim.envelope.payload)
         else:
-            get_destination(claim.destination).deliver(claim.envelope)
+            destination = get_destination(claim.destination)
+            resolve(destination.deliver(claim.envelope))  # type: ignore[func-returns-value]
 
     @staticmethod
     def _is_permanent(claim: Claim, exc: Exception) -> bool:
@@ -195,13 +224,16 @@ class Worker:
             outcome = "dead-lettered"
             retry_in = None
         else:
-            delay = retry_delay(
-                claim.backoff,
-                claim.attempts,
-                base=self._backoff_base,
-                cap=self._backoff_cap,
-                rng=self._rng,
-            )
+            if isinstance(exc, RetryLater):
+                delay = min(exc.delay, self._backoff_cap)
+            else:
+                delay = retry_delay(
+                    claim.backoff,
+                    claim.attempts,
+                    base=self._backoff_base,
+                    cap=self._backoff_cap,
+                    rng=self._rng,
+                )
             recorded = queries.schedule_retry(
                 self.alias, claim, worker=self.name, delay=delay, error=error, traceback=trace
             )

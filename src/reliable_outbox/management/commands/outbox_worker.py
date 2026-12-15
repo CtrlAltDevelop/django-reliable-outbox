@@ -26,6 +26,25 @@ class Command(BaseCommand):
         parser.add_argument("--batch-size", type=int, help="Messages claimed per round trip.")
         parser.add_argument("--lease", type=float, help="Seconds a claimed message stays leased.")
         parser.add_argument("--poll-interval", type=float, help="Seconds between idle polls.")
+        parser.add_argument(
+            "--name",
+            dest="names",
+            action="append",
+            metavar="PATTERN",
+            help="Only event types or job names matching this (* and ?). Repeatable.",
+        )
+        parser.add_argument(
+            "--destination",
+            dest="destinations",
+            action="append",
+            help="Only events for this destination (jobs have none). Repeatable.",
+        )
+        parser.add_argument(
+            "--exclude",
+            action="append",
+            metavar="PATTERN",
+            help="Skip event types or job names matching this. Repeatable.",
+        )
         parser.add_argument("--database", help="Database alias holding the outbox table.")
         parser.add_argument(
             "--burst", action="store_true", help="Exit once nothing is due instead of waiting."
@@ -44,18 +63,24 @@ class Command(BaseCommand):
             raise CommandError("--concurrency must be at least 1.")
 
         stop = threading.Event()
-        workers = [
-            Worker(
-                name=default_worker_name(index),
-                using=options["database"],
-                batch_size=options["batch_size"],
-                lease_seconds=options["lease"],
-                poll_interval=options["poll_interval"],
-                notify=options["notify"],
-                stop_event=stop,
-            )
-            for index in range(concurrency)
-        ]
+        try:
+            workers = [
+                Worker(
+                    name=default_worker_name(index),
+                    using=options["database"],
+                    batch_size=options["batch_size"],
+                    lease_seconds=options["lease"],
+                    poll_interval=options["poll_interval"],
+                    notify=options["notify"],
+                    stop_event=stop,
+                    names=options["names"],
+                    destinations=options["destinations"],
+                    exclude=options["exclude"],
+                )
+                for index in range(concurrency)
+            ]
+        except ValueError as exc:
+            raise CommandError(str(exc)) from exc
         restore = install_signal_handlers(stop)
         try:
             if concurrency == 1:

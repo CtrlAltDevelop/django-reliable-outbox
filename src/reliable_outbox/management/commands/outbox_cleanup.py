@@ -21,6 +21,9 @@ class Command(BaseCommand):
         )
         parser.add_argument("--dead", action="store_true", help="Delete old dead rows too.")
         parser.add_argument(
+            "--cancelled", action="store_true", help="Delete old cancelled rows too."
+        )
+        parser.add_argument(
             "--inbox", action="store_true", help="Delete inbox records past the same age."
         )
         parser.add_argument("--batch-size", type=int, default=5_000)
@@ -36,6 +39,7 @@ class Command(BaseCommand):
             older_than=timedelta(hours=hours),
             include_dead=options["dead"],
             inbox=options["inbox"],
+            include_cancelled=options["cancelled"],
             batch_size=options["batch_size"],
             using=options["database"],
         )

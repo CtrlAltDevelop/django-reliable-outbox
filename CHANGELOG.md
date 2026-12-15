@@ -6,6 +6,53 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- `heartbeat()` extends the lease of the running message, so long handlers and
+  jobs need not inflate `LEASE_SECONDS` (ADR 0006). Raises `LeaseLost` if the
+  message was already taken over.
+- `outbox_worker --name`, `--destination` and `--exclude` (and the matching
+  `Worker` arguments) for dedicated workers. Migration `0006` adds an index on
+  `(name, priority, id)` for pending rows, built `CONCURRENTLY`.
+- `RetryLater(delay)` to choose a retry's time, and webhook `Retry-After`
+  support. Both consume an attempt and are capped at `BACKOFF_MAX_SECONDS`
+  (ADR 0007).
+- Cancel pending or dead messages with `operations.cancel()`, `outbox_cancel`
+  or the admin (ADR 0008). Migration `0007` adds the `cancelled` status and the
+  `cancelled_by` / `cancel_reason` audit columns. `outbox_stats` counts
+  cancelled rows and `outbox_cleanup --cancelled` removes them.
+- `expires_at` on `publish` and `enqueue_with`: an expired message is cancelled
+  instead of delivered and no longer holds its `key` or `unique_key` (ADR 0009).
+  Migrations `0008` and `0009` add the column and, `CONCURRENTLY`, its index.
+  Upgrade all workers before using it.
+  A run that outlives its lease on an expired, keyed message is rolled back,
+  since a later message of the key may already have run.
+- `publish_many()` and `Job.enqueue_many()`: all-or-nothing bulk writes with
+  the same `unique_key` behaviour as single calls.
+- `reliable_outbox.testing.capture_messages()`: capture the messages a block
+  sends and run the jobs and local events in-process.
+- `outbox_stats --max-lag` and `--max-dead`, exiting with status 2 when
+  exceeded.
+- `TRACING` setting: OpenTelemetry context is carried in message headers and
+  each run is a consumer span in the publisher's trace (`opentelemetry` extra).
+
+### Changed
+
+- Python 3.12 and newer is supported again (0.2.x required 3.15).
+- **Breaking:** Django 6.1 is now required; 5.2 and 6.0 are no longer supported.
+- Minimum versions of all optional dependencies raised to their latest releases.
+
+### Fixed
+
+- `reliable_outbox.__version__` reported 0.2.0; it now matches the package version.
+- `async def` handlers, jobs and destinations are now actually run. Before, the
+  coroutine was never awaited and the message was still marked delivered. They
+  run inside the acknowledgement transaction like synchronous code, and an async
+  job's `timeout` is enforced on any thread. A `CancelledError` from inside one
+  is an ordinary failure, not the end of the worker.
+
 ## [0.2.3] - 2026-12-08
 
 ### Changed
@@ -105,7 +152,10 @@ All notable changes to this project are documented here. The format follows
   `message_dead_lettered` signals for metrics.
 - Typed, validated settings under `RELIABLE_OUTBOX`; `py.typed`.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.0...v0.1.1

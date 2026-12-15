@@ -14,8 +14,11 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, overload
 
+from asgiref.sync import iscoroutinefunction
+
+from .awaiting import resolve
 from .conf import BACKOFF_STRATEGIES, Backoff, OnConflict, check_priority
-from .exceptions import JobTimeout, PermanentError
+from .exceptions import JobTimeout, PermanentError, RetryLater
 
 
 class UnknownJob(LookupError):
@@ -59,6 +62,10 @@ class Job[**P, R]:
         functools.update_wrapper(self, fn)
 
     @property
+    def is_async(self) -> bool:
+        return iscoroutinefunction(self.fn)
+
+    @property
     def max_attempts(self) -> int:
         return self.retries + 1
 
@@ -68,14 +75,15 @@ class Job[**P, R]:
     def is_permanent(self, exc: BaseException) -> bool:
         """True when retrying ``exc`` cannot help, so the message goes straight to dead.
 
-        ``PermanentError`` and ``dont_retry_on`` always win; ``JobTimeout`` is
-        always retried; otherwise, if ``retry_on`` is set, anything outside it
+        ``PermanentError`` and ``dont_retry_on`` always win; ``JobTimeout`` and
+        ``RetryLater`` are always retried; otherwise, if ``retry_on`` is set, anything
+        outside it
         is permanent too.
         """
         if isinstance(exc, (PermanentError, *self.dont_retry_on)):
             return True
-        if isinstance(exc, JobTimeout):
-            return False  # a timeout is an outage, whatever retry_on lists
+        if isinstance(exc, (JobTimeout, RetryLater)):
+            return False  # an outage, or an explicit ask, whatever retry_on lists
         return bool(self.retry_on) and not isinstance(exc, self.retry_on)
 
     def __repr__(self) -> str:
@@ -96,6 +104,7 @@ class Job[**P, R]:
         priority: int | None = None,
         unique_key: str | None = None,
         on_conflict: OnConflict = "skip",
+        expires_at: datetime | None = None,
         using: str | None = None,
     ) -> uuid.UUID:
         """``enqueue`` with scheduling and ordering options that can't share its signature.
@@ -105,29 +114,75 @@ class Job[**P, R]:
         and does nothing; with ``on_conflict="replace"`` it instead swaps in the
         new arguments and schedule, unless the first is already running.
         """
-        from .models import Kind  # noqa: PLC0415 - models load after app registry
         from .publishing import write_message  # noqa: PLC0415
 
-        return write_message(
-            kind=Kind.JOB,
-            name=self.name,
-            payload={"args": list(args), "kwargs": dict(kwargs or {})},
+        message = self._message(
+            args=args,
+            kwargs=kwargs,
             key=key,
-            destination="",
-            headers=None,
             run_at=run_at,
             delay=delay,
-            max_attempts=self.max_attempts,
-            backoff=self.backoff,
-            priority=self.priority if priority is None else priority,
+            priority=priority,
             unique_key=unique_key,
             on_conflict=on_conflict,
-            using=using,
+            expires_at=expires_at,
         )
+        return write_message(**message, using=using)
 
-    def run(self, payload: Mapping[str, Any]) -> R:
-        """Invoke the function with the arguments stored by ``enqueue``."""
-        return self.fn(*payload.get("args", ()), **payload.get("kwargs", {}))
+    def enqueue_many(
+        self, calls: Iterable[Mapping[str, Any]], *, using: str | None = None
+    ) -> list[uuid.UUID]:
+        """Enqueue many runs in one go: all are written or none.
+
+        Each item holds ``enqueue_with``'s arguments except ``using``, e.g.
+        ``{"args": [1], "unique_key": "a"}``. ``unique_key`` behaves exactly as
+        for calls made one after another, including between items. Returns a
+        ``message_id`` per item, in order.
+        """
+        from .publishing import write_many  # noqa: PLC0415
+
+        return write_many([self._message(**call) for call in calls], using=using)
+
+    def _message(
+        self,
+        *,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        key: str | None = None,
+        run_at: datetime | None = None,
+        delay: timedelta | None = None,
+        priority: int | None = None,
+        unique_key: str | None = None,
+        on_conflict: OnConflict = "skip",
+        expires_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        from .models import Kind  # noqa: PLC0415 - models load after app registry
+
+        return {
+            "kind": Kind.JOB,
+            "name": self.name,
+            "payload": {"args": list(args), "kwargs": dict(kwargs or {})},
+            "key": key,
+            "destination": "",
+            "headers": None,
+            "run_at": run_at,
+            "delay": delay,
+            "max_attempts": self.max_attempts,
+            "backoff": self.backoff,
+            "priority": self.priority if priority is None else priority,
+            "unique_key": unique_key,
+            "on_conflict": on_conflict,
+            "expires_at": expires_at,
+        }
+
+    def run(self, payload: Mapping[str, Any]) -> Any:
+        """Invoke the function with the arguments stored by ``enqueue``.
+
+        An ``async def`` job is run to completion, its ``timeout`` enforced by
+        cancelling the coroutine.
+        """
+        result = self.fn(*payload.get("args", ()), **payload.get("kwargs", {}))
+        return resolve(result, timeout=self.timeout, label=f"Job {self.name}")
 
 
 def _exception_types(

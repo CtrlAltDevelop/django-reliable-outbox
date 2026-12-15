@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from reliable_outbox.awaiting import resolve
 from reliable_outbox.envelope import Envelope
 from reliable_outbox.handlers import handlers_for
 
@@ -21,4 +22,4 @@ class LocalHandlers:
         if not found:
             raise NoHandler(f"No handler registered for {envelope.name!r}.")
         for fn in found:
-            fn(envelope)
+            resolve(fn(envelope))  # one at a time, in registration order
