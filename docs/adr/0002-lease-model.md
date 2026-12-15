@@ -1,6 +1,6 @@
 # ADR 0002: Leases with a fencing token instead of long-held locks
 
-- Status: accepted
+- Status: accepted; "No heartbeat" is amended by [ADR 0006](0006-explicit-lease-heartbeat.md)
 - Date: 2026-09
 
 ## Context

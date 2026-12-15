@@ -6,9 +6,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
+from uuid import UUID
 
 from django.db import connections
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.db.models.functions import Now
 
 from .conf import get_settings
@@ -16,10 +17,16 @@ from .models import InboxMessage, OutboxMessage, Status
 from .waiting import notify
 
 
+def requeueable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
+    """Dead rows that have not expired."""
+    unexpired = Q(expires_at__isnull=True) | Q(expires_at__gt=Now())
+    return rows.filter(unexpired, status=Status.DEAD)
+
+
 def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | None = None) -> int:
     """Give dead messages a fresh set of attempts, due immediately.
 
-    Only dead rows are touched, so requeueing a selection that also holds
+    Only dead rows that have not expired are touched, so requeueing a selection that also holds
     pending or delivered messages is safe. ``last_error`` is kept so the reason
     for the previous failure is still visible after the retry.
     """
@@ -28,7 +35,7 @@ def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | N
         rows = messages.using(alias)
     else:
         rows = OutboxMessage.objects.using(alias).filter(pk__in=list(messages))
-    count = rows.filter(status=Status.DEAD).update(
+    count = requeueable(rows).update(
         status=Status.PENDING,
         attempts=0,
         run_at=Now(),
@@ -38,6 +45,50 @@ def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | N
     )
     if count:
         notify(alias)
+    return count
+
+
+def cancellable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
+    """Dead rows, and pending rows no worker holds a live lease on."""
+    unleased = Q(locked_until__isnull=True) | Q(locked_until__lt=Now())
+    return rows.filter(Q(status=Status.DEAD) | Q(status=Status.PENDING) & unleased)
+
+
+def cancel(
+    messages: QuerySet[OutboxMessage] | Iterable[int | UUID | str],
+    *,
+    reason: str = "",
+    by: str = "",
+    using: str | None = None,
+) -> int:
+    """Never deliver these messages. Takes a queryset, row ids or ``message_id`` UUIDs.
+
+    Rows are kept, as ``cancelled``, with who and why. Only pending and dead
+    rows change: a message a worker is running is skipped, so the count can be
+    smaller than the selection. A cancelled message no longer holds its ``key``.
+    """
+    alias = using or get_settings().DATABASE
+    everything = OutboxMessage.objects.using(alias)
+    if isinstance(messages, QuerySet):
+        selected = everything.filter(pk__in=messages.using(alias).values_list("pk", flat=True))
+    else:
+        items = list(messages)
+        pks = [i for i in items if isinstance(i, int)]
+        # UUID() raises on anything else, so a typo cannot pass as "nothing to do".
+        uuids = [i if isinstance(i, UUID) else UUID(i) for i in items if not isinstance(i, int)]
+        selected = everything.filter(Q(pk__in=pks) | Q(message_id__in=uuids))
+    # The conditions sit on the UPDATE itself, so PostgreSQL rechecks them
+    # after waiting for a concurrent claim to commit.
+    count = cancellable(selected).update(
+        status=Status.CANCELLED,
+        completed_at=Now(),
+        locked_until=None,
+        locked_by="",
+        cancelled_by=by[:150],
+        cancel_reason=reason,
+    )
+    if count:
+        notify(alias)  # later messages of a cancelled key may now be due
     return count
 
 
@@ -54,12 +105,16 @@ class OutboxStats:
     delivered: int
     oldest_ready_seconds: float | None
     """How long the oldest due message has been waiting: the queue's lag."""
+    cancelled: int = 0
 
 
 def stats(*, using: str | None = None) -> OutboxStats:
     """A snapshot of the queue in one scan, cheap enough for a metrics scrape."""
     alias = using or get_settings().DATABASE
-    unleased = "(locked_until IS NULL OR locked_until < now())"
+    unleased = (
+        "(locked_until IS NULL OR locked_until < now()) "
+        "AND (expires_at IS NULL OR expires_at > now())"
+    )
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""
@@ -71,12 +126,13 @@ def stats(*, using: str | None = None) -> OutboxStats:
                 count(*) FILTER (WHERE status = 'dead'),
                 count(*) FILTER (WHERE status = 'delivered'),
                 extract(epoch FROM now() - min(run_at)
-                        FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased}))
+                        FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased})),
+                count(*) FILTER (WHERE status = 'cancelled')
             FROM {OutboxMessage._meta.db_table}
             """
         )
         # An aggregate without GROUP BY always returns exactly one row.
-        ready, in_flight, scheduled, retrying, dead, delivered, lag = cursor.fetchone()
+        ready, in_flight, scheduled, retrying, dead, delivered, lag, cancelled = cursor.fetchone()
     return OutboxStats(
         ready=ready,
         in_flight=in_flight,
@@ -85,6 +141,7 @@ def stats(*, using: str | None = None) -> OutboxStats:
         dead=dead,
         delivered=delivered,
         oldest_ready_seconds=None if lag is None else float(lag),
+        cancelled=cancelled,
     )
 
 
@@ -93,19 +150,24 @@ def cleanup(
     older_than: timedelta,
     include_dead: bool = False,
     inbox: bool = False,
+    include_cancelled: bool = False,
     batch_size: int = 5_000,
     using: str | None = None,
 ) -> int:
     """Delete finished rows older than ``older_than``, in batches.
 
     Small batches keep each DELETE's locks and WAL burst short, so cleanup can
-    run next to live workers. Dead rows are kept unless asked for: they are
-    the evidence someone still has to look at. With ``inbox``, dedup records
+    run next to live workers. Dead and cancelled rows are kept unless asked
+    for: they are the evidence and audit trail someone may still need. With ``inbox``, dedup records
     past the same age go too; a duplicate arriving after that is no longer
     recognised, so pick an age well beyond your longest redelivery window.
     """
     alias = using or get_settings().DATABASE
-    statuses = ["delivered", "dead"] if include_dead else ["delivered"]
+    statuses = ["delivered"]
+    if include_dead:
+        statuses.append("dead")
+    if include_cancelled:
+        statuses.append("cancelled")
     deleted = _delete_in_batches(
         alias,
         OutboxMessage._meta.db_table,

@@ -16,9 +16,11 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 
 from reliable_outbox.envelope import Envelope
-from reliable_outbox.exceptions import PermanentError
+from reliable_outbox.exceptions import PermanentError, RetryLater
 
 SIGNATURE_HEADER = "X-Outbox-Signature"
 MESSAGE_ID_HEADER = "X-Outbox-Message-Id"
@@ -29,6 +31,23 @@ _RETRYABLE_STATUS = frozenset({408, 425, 429})
 
 class DeliveryError(Exception):
     """The endpoint could not take the message right now; it will be retried."""
+
+
+class DeliveryDeferred(DeliveryError, RetryLater):
+    """The endpoint said when to come back (``Retry-After``)."""
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Seconds asked for by a ``Retry-After`` header; None if absent, unreadable or past."""
+    value = (value or "").strip()
+    if value.isascii() and value.isdigit():
+        return float(value) or None
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    seconds = when.replace(tzinfo=when.tzinfo or UTC).timestamp() - time.time()
+    return seconds if seconds > 0 else None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -125,6 +144,10 @@ class WebhookDestination:
             # same bytes again will not change its mind.
             if 400 <= exc.code < 500 and exc.code not in _RETRYABLE_STATUS:
                 raise PermanentError(f"{self.url} rejected the message: HTTP {exc.code}") from exc
-            raise DeliveryError(f"{self.url} answered HTTP {exc.code}") from exc
+            reason = f"{self.url} answered HTTP {exc.code}"
+            delay = _retry_after(exc.headers.get("Retry-After"))
+            if delay is not None:
+                raise DeliveryDeferred(delay, reason) from exc
+            raise DeliveryError(reason) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             raise DeliveryError(f"{self.url} unreachable: {exc}") from exc

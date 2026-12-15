@@ -10,7 +10,7 @@ pick it up even if this process dies on the next line.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
@@ -20,7 +20,8 @@ from django.db import models, transaction
 from django.db.models.functions import Now
 
 from .conf import ON_CONFLICT_CHOICES, Backoff, OnConflict, check_priority, get_settings
-from .models import Kind, OutboxMessage
+from .models import Kind, OutboxMessage, Status
+from .tracing import inject_headers
 
 
 class NotInTransaction(RuntimeError):
@@ -35,7 +36,66 @@ def resolve_destination(event_type: str) -> str:
     return "default"
 
 
-def write_message(
+def write_message(*, using: str | None, **message: Any) -> uuid.UUID:
+    """Insert one row on the caller's connection. Shared by ``publish`` and jobs.
+
+    With ``unique_key``, a pending row of the same ``name`` and key is reused
+    instead: its id is returned and, for ``on_conflict="replace"``, its payload
+    and schedule are overwritten (unless a worker has it leased).
+    """
+    alias = _join(using, message["name"])
+    fields, on_conflict = _row(**message)
+    manager = OutboxMessage.objects.using(alias)
+    if fields["unique_key"] is None:
+        manager.create(**fields)
+        message_id: uuid.UUID = fields["message_id"]
+        return message_id
+    return _write_unique(manager, fields, on_conflict=on_conflict)
+
+
+_BULK_BATCH = 1000
+
+
+def write_many(messages: list[dict[str, Any]], *, using: str | None) -> list[uuid.UUID]:
+    """Insert many rows, all or none, ids ascending in the order given.
+
+    Runs of rows without a ``unique_key`` share one INSERT.
+    """
+    if not messages:
+        return []
+    alias = _join(using, messages[0]["name"])
+    rows = [_row(**message) for message in messages]  # reject before writing any
+    manager = OutboxMessage.objects.using(alias)
+    ids: list[uuid.UUID] = []
+    batch: list[OutboxMessage] = []
+    with transaction.atomic(using=alias):
+        for fields, on_conflict in rows:
+            if fields["unique_key"] is None:
+                batch.append(OutboxMessage(**fields))
+                ids.append(fields["message_id"])
+                continue
+            # Flush first: per-key order is id order.
+            manager.bulk_create(batch, batch_size=_BULK_BATCH)
+            batch = []
+            # shortcut: one round trip per unique row, so each settles exactly
+            # as enqueue_with would; batch them if bulk unique jobs get slow.
+            ids.append(_write_unique(manager, fields, on_conflict=on_conflict))
+        manager.bulk_create(batch, batch_size=_BULK_BATCH)
+    return ids
+
+
+def _join(using: str | None, name: str) -> str:
+    """The alias to write to, refusing autocommit under ``REQUIRE_TRANSACTION``."""
+    config = get_settings()
+    alias = using or config.DATABASE
+    if config.REQUIRE_TRANSACTION and not transaction.get_connection(alias).in_atomic_block:
+        raise NotInTransaction(
+            f"{name!r} was sent outside transaction.atomic() while REQUIRE_TRANSACTION is on."
+        )
+    return alias
+
+
+def _row(
     *,
     kind: Kind,
     name: str,
@@ -47,27 +107,18 @@ def write_message(
     delay: timedelta | None,
     max_attempts: int,
     backoff: Backoff,
-    using: str | None,
     priority: int = 0,
     unique_key: str | None = None,
     on_conflict: OnConflict = "skip",
-) -> uuid.UUID:
-    """Insert one row on the caller's connection. Shared by ``publish`` and jobs.
-
-    With ``unique_key``, a pending row of the same ``name`` and key is reused
-    instead: its id is returned and, for ``on_conflict="replace"``, its payload
-    and schedule are overwritten (unless a worker has it leased).
-    """
-    config = get_settings()
-    alias = using or config.DATABASE
-    if config.REQUIRE_TRANSACTION and not transaction.get_connection(alias).in_atomic_block:
-        raise NotInTransaction(
-            f"{name!r} was sent outside transaction.atomic() while REQUIRE_TRANSACTION is on."
-        )
+    expires_at: datetime | None = None,
+) -> tuple[dict[str, Any], OnConflict]:
+    """Validate one message and turn it into model fields."""
     if run_at is not None and delay is not None:
         raise ValueError("Pass run_at or delay, not both.")
     if run_at is not None and run_at.tzinfo is None:
         raise ValueError("run_at must be timezone-aware.")
+    if expires_at is not None and expires_at.tzinfo is None:
+        raise ValueError("expires_at must be timezone-aware.")
     if key == "":
         raise ValueError("key must be a non-empty string or None.")
     if unique_key == "":
@@ -84,27 +135,23 @@ def write_message(
             Now() + models.Value(delay), output_field=models.DateTimeField()
         )
 
-    message_id = uuid.uuid4()
     fields: dict[str, Any] = {
-        "message_id": message_id,
+        "message_id": uuid.uuid4(),
         "kind": kind,
         "name": name,
         "payload": payload,
-        "headers": dict(headers or {}),
+        "headers": inject_headers(headers or {}),
         "key": key,
         "destination": destination,
         "max_attempts": max_attempts,
         "backoff": backoff,
         "priority": priority,
         "unique_key": unique_key,
+        "expires_at": expires_at,
     }
     if scheduled is not None:
         fields["run_at"] = scheduled
-    manager = OutboxMessage.objects.using(alias)
-    if unique_key is None:
-        manager.create(**fields)
-        return message_id
-    return _write_unique(manager, fields, on_conflict=on_conflict)
+    return fields, on_conflict
 
 
 _UNIQUE_ATTEMPTS = 3
@@ -116,6 +163,13 @@ def _write_unique(
     """Insert unless a pending twin exists (``ON CONFLICT DO NOTHING``), then settle which won."""
     message_id: uuid.UUID = fields["message_id"]
     twin = {"name": fields["name"], "unique_key": fields["unique_key"], "status": "pending"}
+    # An expired twin must not hold the key against a fresh call.
+    manager.filter(**twin, expires_at__lte=Now()).filter(_unleased()).update(
+        status=Status.CANCELLED,
+        completed_at=Now(),
+        cancelled_by="expiry",
+        cancel_reason="expired",
+    )
     # The twin can be delivered between our failed insert and the lookup, so
     # try again; the next insert then succeeds.
     for _ in range(_UNIQUE_ATTEMPTS):
@@ -128,18 +182,23 @@ def _write_unique(
             # the row keeps its id, so moving it to another key would reorder it.
             replaced = (
                 manager.filter(message_id=existing, status="pending")
-                .filter(models.Q(locked_until__isnull=True) | models.Q(locked_until__lt=Now()))
+                .filter(_unleased())
                 .update(
                     payload=fields["payload"],
                     headers=fields["headers"],
                     priority=fields["priority"],
                     run_at=fields.get("run_at", Now()),
+                    expires_at=fields["expires_at"],
                 )
             )
             if not replaced and not manager.filter(message_id=existing, status="pending").exists():
                 continue  # delivered in the meantime: insert a fresh row
         return existing
     raise RuntimeError(f"Could not settle unique message {fields['name']!r}; try again.")
+
+
+def _unleased() -> models.Q:
+    return models.Q(locked_until__isnull=True) | models.Q(locked_until__lt=Now())
 
 
 def publish(
@@ -153,6 +212,7 @@ def publish(
     delay: timedelta | None = None,
     max_attempts: int | None = None,
     priority: int = 0,
+    expires_at: datetime | None = None,
     using: str | None = None,
 ) -> uuid.UUID:
     """Record an event, to be delivered only if the surrounding transaction commits.
@@ -160,9 +220,50 @@ def publish(
     ``payload`` must be JSON-serialisable (Django's encoder, so dates, UUIDs and
     decimals are accepted and arrive as strings). Messages that share a ``key``
     are delivered one at a time in insertion order; a higher ``priority`` is
-    claimed first, but never ahead of an older message of its own key. Returns the ``message_id``
+    claimed first, but never ahead of an older message of its own key. A message
+    not delivered by ``expires_at`` is cancelled instead. Returns the ``message_id``
     consumers can deduplicate on.
     """
+    message = _event(
+        event_type,
+        payload,
+        key=key,
+        destination=destination,
+        headers=headers,
+        run_at=run_at,
+        delay=delay,
+        max_attempts=max_attempts,
+        priority=priority,
+        expires_at=expires_at,
+    )
+    return write_message(**message, using=using)
+
+
+def publish_many(
+    events: Iterable[Mapping[str, Any]], *, using: str | None = None
+) -> list[uuid.UUID]:
+    """``publish`` many events in one go: all are written or none.
+
+    Each item holds ``publish``'s arguments (``event_type``, ``payload`` and any
+    keyword but ``using``). Returns their ``message_id``s in the order given,
+    which is also their order within a ``key``.
+    """
+    return write_many([_event(**event) for event in events], using=using)
+
+
+def _event(
+    event_type: str,
+    payload: Any,
+    *,
+    key: str | None = None,
+    destination: str | None = None,
+    headers: Mapping[str, Any] | None = None,
+    run_at: datetime | None = None,
+    delay: timedelta | None = None,
+    max_attempts: int | None = None,
+    priority: int = 0,
+    expires_at: datetime | None = None,
+) -> dict[str, Any]:
     if not event_type:
         raise ValueError("event_type must be a non-empty string.")
     config = get_settings()
@@ -171,17 +272,17 @@ def publish(
         raise ImproperlyConfigured(f"Unknown outbox destination {target!r}.")
     if max_attempts is not None and max_attempts < 1:
         raise ValueError("max_attempts must be at least 1.")
-    return write_message(
-        kind=Kind.EVENT,
-        name=event_type,
-        payload=payload,
-        key=key,
-        destination=target,
-        headers=headers,
-        run_at=run_at,
-        delay=delay,
-        max_attempts=max_attempts or config.MAX_ATTEMPTS,
-        backoff=config.BACKOFF,
-        priority=priority,
-        using=using,
-    )
+    return {
+        "kind": Kind.EVENT,
+        "name": event_type,
+        "payload": payload,
+        "key": key,
+        "destination": target,
+        "headers": headers,
+        "run_at": run_at,
+        "delay": delay,
+        "max_attempts": max_attempts or config.MAX_ATTEMPTS,
+        "backoff": config.BACKOFF,
+        "priority": priority,
+        "expires_at": expires_at,
+    }

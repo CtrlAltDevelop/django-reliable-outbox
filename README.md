@@ -112,10 +112,10 @@ backoff, dead-lettering and requeue, webhook signatures, inbox dedup.
 |---|---|---|
 | **Delivery** | **At least once. Not exactly once.** | A committed message is delivered until it succeeds or runs out of attempts. It can be delivered **more than once**: if a worker dies after the destination accepted the message but before the acknowledgement commits, or its lease expires mid-run, the message goes out again. Consumers must be idempotent; see the [inbox](#inbox-deduplicating-on-the-consumer-side). |
 | Rolled-back transaction publishes nothing | Yes | The row is part of your transaction. Savepoints too: a rolled-back `atomic()` block drops only its own messages. |
-| Nothing lost once committed | Yes | The row is durable when `COMMIT` returns. A crashed worker's messages come back when its lease expires. |
+| Nothing lost once committed | Yes | Unless an operator cancels it or its `expires_at` passes. The row is durable when `COMMIT` returns. A crashed worker's messages come back when its lease expires. |
 | DB writes of local handlers and jobs happen once | Yes | Handlers and jobs run in the same transaction as the fenced acknowledgement. A failed or superseded run rolls back its writes. Covers the outbox's own database only. |
 | External side effects happen once | **No** | An email sent or an HTTP call made before a crash is made again. Use idempotency keys (`envelope.message_id`) or the inbox. |
-| Two workers never run one message at the same time | While the lease is valid | `SKIP LOCKED` and leases prevent it. If a handler outlives `LEASE_SECONDS`, another worker may start it; the slower run's DB writes are then rolled back by the fence, but its external effects are not. Set the lease longer than your slowest handler. |
+| Two workers never run one message at the same time | While the lease is valid | `SKIP LOCKED` and leases prevent it. If a handler outlives `LEASE_SECONDS`, another worker may start it; the slower run's DB writes are then rolled back by the fence, but its external effects are not. Set the lease longer than your slowest handler, or have long ones call [`heartbeat()`](#long-running-work). |
 | Per-key order | Yes, for messages sharing a `key` | One at a time, in insertion (`id`) order, across all workers, through retries. Different keys and unkeyed messages run in parallel. Concurrent transactions publishing the same key are ordered by id, not by commit; serialise them with a row lock on the aggregate if that matters ([ADR 0003](docs/adr/0003-per-key-ordering.md)). |
 | A failed message doesn't block its key forever | Configurable | Retries always hold the key. A dead-lettered head holds it until requeued with `BLOCK_KEY_ON_DEAD_LETTER=True` (default), or lets later messages pass with `False`. |
 | Global order across keys | No | Roughly FIFO by id, not guaranteed. |
@@ -136,6 +136,7 @@ publish(
     headers={"trace_id": "..."},
     max_attempts=20,            # default: RELIABLE_OUTBOX["MAX_ATTEMPTS"]
     priority=10,                # higher is claimed first (default 0)
+    expires_at=deadline,        # aware datetime; never delivered after it
 )                               # returns the message_id (UUID)
 ```
 
@@ -143,6 +144,22 @@ publish(
 insert is its own transaction and commits immediately, like any other write.
 Set `REQUIRE_TRANSACTION = True` to make that an error, which catches the "I
 thought this was in the transaction" bug.
+
+To write many at once, in one `INSERT` and all or nothing:
+
+```python
+publish_many(
+    {"event_type": "order.shipped", "payload": {"id": o.id}, "key": f"order-{o.id}"}
+    for o in orders
+)
+charge.enqueue_many([{"args": [i], "unique_key": str(i)} for i in invoice_ids])
+```
+
+Items take the same arguments as `publish` and `enqueue_with` (except `using`).
+Ids are returned in order, and that is the per-key order. `unique_key` behaves
+as for one call after another; each such item costs its own round trips, and two
+transactions bulk-enqueueing the same unique keys in opposite order can
+deadlock (PostgreSQL aborts one).
 
 ### Jobs
 
@@ -194,6 +211,45 @@ schedule, unless a worker already has the first one leased, in which case that
 run goes ahead untouched and the repeat is dropped. The key is scoped to the
 job's name and frees up once the message is delivered or dead.
 
+### Async handlers and jobs
+
+Handlers, jobs and custom destinations may be `async def`; the worker runs them
+to completion with `asgiref`. Django's async ORM (and `sync_to_async`, with its
+default `thread_sensitive=True`) uses the worker's connection, so the writes
+commit or roll back with the acknowledgement like synchronous ones. Work moved
+to another thread (`thread_sensitive=False`) or left running in an un-awaited
+task is outside that guarantee. `inbox.idempotent` works on async handlers.
+
+### Long-running work
+
+A handler or job that may outlive `LEASE_SECONDS` extends its own lease:
+
+```python
+from reliable_outbox import heartbeat
+
+@job(name="reports.build")
+def build_report(report_id: int) -> None:
+    for chunk in chunks(report_id):
+        render(chunk)
+        heartbeat()          # leased for another LEASE_SECONDS; heartbeat(600) for longer
+```
+
+The extension is committed at once over a separate, short-lived connection. If
+another worker has already taken the message over, `heartbeat()` raises
+`LeaseLost`; let it propagate and this run's database writes roll back. There is
+no background heartbeat, so a hung handler still loses its lease. It needs the
+default `READ COMMITTED` isolation. In `async def` code, call
+`await sync_to_async(heartbeat)()`.
+
+### Expiry
+
+`expires_at` (on `publish` and `enqueue_with`) is for work that is worthless
+late. A message not delivered by then is never claimed again; a worker records
+it as `cancelled` with reason `expired`. It stops holding its `key` and
+`unique_key` at once, dead-lettered or not. A run already in progress finishes
+and keeps its key until then
+([ADR 0009](docs/adr/0009-message-expiry.md)).
+
 ### Failures
 
 Any exception is a failed attempt, retried after
@@ -212,6 +268,42 @@ python manage.py outbox_requeue --all
 ```
 
 or with the admin's *Requeue selected dead messages* action.
+
+### Cancelling
+
+Pending and dead messages can be cancelled. The row is kept with status
+`cancelled`, when (`completed_at`), who (`cancelled_by`) and why
+(`cancel_reason`), and it no longer holds its `key` or `unique_key`.
+
+```python
+from reliable_outbox.operations import cancel
+
+cancel([message_id], reason="order withdrawn", by="support")   # ids or message_ids
+```
+
+```bash
+python manage.py outbox_cancel 1234 1235 --reason "bad data"
+python manage.py outbox_cancel --name billing.charge --dry-run
+```
+
+The admin has a *Cancel selected pending or dead messages* action. A message a
+worker is running is skipped, not interrupted; the count tells you how many
+were cancelled. Cancellation is final
+([ADR 0008](docs/adr/0008-cancel-keeps-the-row.md)).
+
+To pick the retry time yourself, raise `RetryLater`:
+
+```python
+from reliable_outbox import RetryLater
+
+raise RetryLater(timedelta(minutes=2))   # or seconds
+```
+
+It is retried even if the job's `retry_on` / `dont_retry_on` would say
+otherwise, its run rolls back like any failure, and it **consumes an attempt**,
+so a message cannot defer itself forever
+([ADR 0007](docs/adr/0007-retry-later-consumes-an-attempt.md)). The delay is
+capped at `BACKOFF_MAX_SECONDS`.
 
 ### Destinations
 
@@ -257,7 +349,10 @@ if not verify_signature(request.body, request.headers["X-Outbox-Signature"], SEC
 ```
 
 A 2xx response acknowledges. 408, 425, 429, 5xx and network errors are
-retried; any other 4xx is treated as permanent.
+retried; any other 4xx is treated as permanent. A `Retry-After` header
+(seconds or an HTTP date) on a retried response sets the next attempt's time,
+capped at `BACKOFF_MAX_SECONDS`; it replaces the backoff, and the attempt still
+counts.
 
 If a destination is down for an hour, nothing is lost: its messages fail,
 back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
@@ -299,12 +394,55 @@ a worker finishes the message in hand, returns the unstarted rest of its batch
 to the queue and exits. A second signal stops it immediately; the leases of
 anything in flight then expire and those messages are retried.
 
+Dedicated workers take a slice of the queue (each option is repeatable):
+
+```bash
+python manage.py outbox_worker --name "reports.*"      # event types or job names; * and ?
+python manage.py outbox_worker --exclude "reports.*"   # everything else
+python manage.py outbox_worker --destination partner   # events only; jobs have no destination
+```
+
+Make sure every message is accepted by some worker: one that none takes waits
+forever, and holds later messages of its `key` whichever worker they match.
+Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
+past the messages they skip.
+
+### Tracing
+
+```python
+RELIABLE_OUTBOX = {"TRACING": True}   # needs the [opentelemetry] extra
+```
+
+With it on in both the publishing and the worker processes, `publish` and
+`enqueue` store the current trace context in the message headers, and each run
+is a `CONSUMER` span named `outbox.process <name>`, a child of the span that
+published it. Configure your `TracerProvider` as usual. The headers travel to
+external destinations too, including any `baggage`: keep secrets out of it.
+
+### Testing your code
+
+```python
+from reliable_outbox.testing import capture_messages
+
+def test_order(db):
+    with capture_messages() as outbox:
+        place_order(cart)
+    assert [m.name for m in outbox.messages] == ["order.created", "shop.jobs.send_receipt"]
+    outbox.run()                       # runs handlers and jobs here, raising what they raise
+```
+
+No worker or commit is needed, so it works in a plain `TestCase`. `run()`
+follows the worker's order, ignores delays, skips expired messages, includes
+messages sent by the ones it runs, and never sends to external destinations.
+It does not exercise retries or leases.
+
 ### Operations
 
 ```bash
 python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retrying, dead, lag
+python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
-python manage.py outbox_cleanup --older-than 24 --dead --inbox
+python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
 ```
 
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be
@@ -353,7 +491,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `DATABASE` | `"default"` | Alias holding the outbox table. Must be the database your business data is in, or `publish` stops being atomic with it. |
 | `REQUIRE_TRANSACTION` | `False` | Raise `NotInTransaction` when publishing or enqueueing in autocommit mode. |
 | `BATCH_SIZE` | `10` | Messages claimed per round trip. |
-| `LEASE_SECONDS` | `60` | How long a claim is exclusive. Must exceed your slowest handler. Also the recovery delay after a worker crash. |
+| `LEASE_SECONDS` | `60` | How long a claim is exclusive. Must exceed your slowest handler, or its gap between `heartbeat()` calls. Also the recovery delay after a worker crash. |
 | `POLL_INTERVAL` | `1.0` | Longest an idle worker sleeps: the latency bound when NOTIFY is off or a notification is lost, and how late a retry or scheduled message may start. |
 | `NOTIFY` | `True` | LISTEN for inserts (needs psycopg 3; otherwise polls, with a warning). |
 | `MAX_ATTEMPTS` | `10` | Attempts for events. Jobs use `retries + 1`. |
@@ -363,6 +501,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `BLOCK_KEY_ON_DEAD_LETTER` | `True` | Whether a dead message holds back later messages of its key. |
 | `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
+| `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 
@@ -422,7 +561,7 @@ that roll back a superseded run, event destinations, or an inbox.
 
 **This library** is narrower on purpose: it makes "this happened, so that must
 happen" reliable, with the guarantees above. It doesn't do result backends,
-task chaining, rate limiting, cron schedules, priorities or named queues. Its
+task chaining, rate limiting, cron schedules or named queues. Its
 throughput is bounded by PostgreSQL commits: plenty for domain events and
 follow-up jobs, too little for a firehose. The closest relative is
 [procrastinate](https://github.com/procrastinate-org/procrastinate), a
@@ -441,6 +580,10 @@ The decisions behind the guarantees are written up as ADRs in
 - [0003: per-key ordering](docs/adr/0003-per-key-ordering.md)
 - [0004: at-least-once, and the inbox](docs/adr/0004-at-least-once-and-inbox.md)
 - [0005: NOTIFY trigger with polling fallback](docs/adr/0005-notify-trigger-with-polling-fallback.md)
+- [0006: explicit lease heartbeat](docs/adr/0006-explicit-lease-heartbeat.md)
+- [0007: `RetryLater` consumes an attempt](docs/adr/0007-retry-later-consumes-an-attempt.md)
+- [0008: cancelling keeps the row](docs/adr/0008-cancel-keeps-the-row.md)
+- [0009: message expiry](docs/adr/0009-message-expiry.md)
 
 ## Development
 

@@ -92,6 +92,10 @@ class OutboxSettings:
     """``(pattern, destination)`` pairs matched with ``fnmatch`` against the
     event type, first match wins. Unmatched events go to ``"default"``."""
 
+    TRACING: bool = False
+    """Carry the OpenTelemetry trace context from publish to delivery (needs the
+    ``opentelemetry`` extra)."""
+
     RETENTION_HOURS: float = 24.0 * 7
     AUTODISCOVER: tuple[str, ...] = ("jobs", "outbox_handlers")
 
@@ -173,9 +177,16 @@ def _validate_scalars(values: dict[str, Any]) -> None:
         if name in values:
             _positive(name, values[name])
             values[name] = float(values[name])
-    for name in ("REQUIRE_TRANSACTION", "BLOCK_KEY_ON_DEAD_LETTER", "NOTIFY"):
+    for name in ("REQUIRE_TRANSACTION", "BLOCK_KEY_ON_DEAD_LETTER", "NOTIFY", "TRACING"):
         if name in values:
             _flag(name, values[name])
+    if values.get("TRACING"):
+        try:
+            import opentelemetry.propagate  # noqa: F401, PLC0415 - optional dependency
+        except ImportError as exc:
+            raise ImproperlyConfigured(
+                f"{SETTING_NAME}['TRACING'] needs django-reliable-outbox[opentelemetry]."
+            ) from exc
 
     if "BACKOFF" in values and values["BACKOFF"] not in BACKOFF_STRATEGIES:
         raise ImproperlyConfigured(

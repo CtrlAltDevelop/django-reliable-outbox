@@ -8,7 +8,7 @@ from django.db.models.functions import Now
 from django.http import HttpRequest
 
 from .models import InboxMessage, OutboxMessage, Status
-from .operations import requeue
+from .operations import cancel, requeue
 
 # ModelAdmin is generic only in django-stubs; at runtime it can't be subscripted.
 if TYPE_CHECKING:
@@ -37,13 +37,14 @@ class StateFilter(admin.SimpleListFilter):
     ) -> QuerySet[OutboxMessage]:
         pending = queryset.filter(status=Status.PENDING)
         unleased = Q(locked_until__isnull=True) | Q(locked_until__lt=Now())
+        unexpired = Q(expires_at__isnull=True) | Q(expires_at__gt=Now())
         match self.value():
             case "ready":
-                return pending.filter(unleased, run_at__lte=Now())
+                return pending.filter(unleased, unexpired, run_at__lte=Now())
             case "in_flight":
                 return pending.filter(locked_until__gte=Now())
             case "scheduled":
-                return pending.filter(unleased, run_at__gt=Now())
+                return pending.filter(unleased, unexpired, run_at__gt=Now())
             case "retrying":
                 return pending.exclude(last_error="")
         return queryset
@@ -67,7 +68,7 @@ class OutboxMessageAdmin(OutboxAdminBase):
     search_fields = ("=message_id", "name", "=key", "last_error")
     ordering = ("-id",)
     date_hierarchy = "created_at"
-    actions = ("requeue_selected",)
+    actions = ("requeue_selected", "cancel_selected")
     # Rows are written by publish() and the worker; editing them by hand would
     # sidestep the leases and fencing that keep delivery honest.
     readonly_fields = tuple(
@@ -94,7 +95,18 @@ class OutboxMessageAdmin(OutboxAdminBase):
         skipped = queryset.count() - count
         text = f"Requeued {count} dead message(s)."
         if skipped:
-            text += f" Skipped {skipped} that were not dead."
+            expired = queryset.filter(status=Status.DEAD, expires_at__lte=Now()).exists()
+            reason = "not dead or had expired" if expired else "not dead"
+            text += f" Skipped {skipped} that were {reason}."
+        self.message_user(request, text, messages.SUCCESS if count else messages.WARNING)
+
+    @admin.action(description="Cancel selected pending or dead messages", permissions=["requeue"])
+    def cancel_selected(self, request: HttpRequest, queryset: QuerySet[OutboxMessage]) -> None:
+        total = queryset.count()
+        count = cancel(queryset, by=request.user.get_username(), reason="Cancelled in the admin")
+        text = f"Cancelled {count} message(s)."
+        if total > count:
+            text += f" Skipped {total - count} that were running or already finished."
         self.message_user(request, text, messages.SUCCESS if count else messages.WARNING)
 
     def has_requeue_permission(self, request: HttpRequest) -> bool:
