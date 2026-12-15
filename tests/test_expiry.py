@@ -4,6 +4,7 @@ import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from django.db import connections
 from django.db.models.functions import Now
 
 from reliable_outbox import publish, queries
@@ -121,3 +122,27 @@ def test_expired_rows_are_neither_backlog_nor_requeueable() -> None:
 def test_expires_at_must_be_aware() -> None:
     with pytest.raises(ValueError, match="expires_at"):
         publish("test.record", {}, expires_at=datetime(2030, 1, 1))
+
+
+@pytest.mark.parametrize("key", ["k", None])
+def test_an_expired_run_that_outlived_its_lease_only_commits_if_nothing_could_pass_it(
+    key: str | None,
+) -> None:
+    publish("test.record", {"seq": 1, "sleep": 1.0}, key=key, expires_at=in_seconds(0.5))
+
+    Worker(lease_seconds=0.6).run_once()
+
+    # Keyed: the next of its key was free to start, so this late write must not land.
+    assert handled() == ([] if key else [1])
+
+
+def test_a_late_ack_or_heartbeat_cannot_follow_a_successor_of_its_key() -> None:
+    publish("test.record", {"seq": 1}, key="k")
+    [stale] = queries.claim("default", worker="w", limit=1, lease_seconds=60)
+    OutboxMessage.objects.update(locked_until=Now() - timedelta(seconds=1))
+    expire_all()
+    publish("test.record", {"seq": 2}, key="k")
+    assert len(queries.claim("default", worker="x", limit=1, lease_seconds=60)) == 1
+
+    assert not queries.extend_lease(connections["default"], stale, worker="w", seconds=60)
+    assert not queries.mark_delivered("default", stale, worker="w")

@@ -183,6 +183,15 @@ def claim(
 _FENCE = "id = %(id)s AND attempts = %(attempts)s AND locked_by = %(worker)s AND status = 'pending'"
 
 
+# An expired message with a lapsed lease no longer holds its key, so a later one
+# may already have run: a late ack or heartbeat must not count. clock_timestamp(),
+# because the ack runs in the handler's transaction, where now() is its start.
+_HOLDS_KEY = (
+    "(key IS NULL OR expires_at IS NULL OR expires_at > clock_timestamp() "
+    "OR locked_until >= clock_timestamp())"
+)
+
+
 def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
     return {"id": claim.id, "attempts": claim.attempts, "worker": worker}
 
@@ -194,7 +203,7 @@ def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
             f"""
             UPDATE {TABLE}
             SET status = 'delivered', completed_at = now(), locked_until = NULL
-            WHERE {_FENCE}
+            WHERE {_FENCE} AND {_HOLDS_KEY}
             """,
             _fence(claim, worker),
         )
@@ -231,7 +240,7 @@ def extend_lease(
             f"""
             UPDATE {TABLE}
             SET locked_until = now() + make_interval(secs => %(lease)s)
-            WHERE {_FENCE}
+            WHERE {_FENCE} AND {_HOLDS_KEY}
             """,
             {"lease": seconds, **_fence(claim, worker)},
         )

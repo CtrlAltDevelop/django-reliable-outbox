@@ -25,6 +25,8 @@ All notable changes to this project are documented here. The format follows
   instead of delivered and no longer holds its `key` or `unique_key` (ADR 0009).
   Migrations `0008` and `0009` add the column and, `CONCURRENTLY`, its index.
   Upgrade all workers before using it.
+  A run that outlives its lease on an expired, keyed message is rolled back,
+  since a later message of the key may already have run.
 - `publish_many()` and `Job.enqueue_many()`: all-or-nothing bulk writes with
   the same `unique_key` behaviour as single calls.
 - `reliable_outbox.testing.capture_messages()`: capture the messages a block

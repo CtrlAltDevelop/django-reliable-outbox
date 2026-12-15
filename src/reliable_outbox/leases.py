@@ -55,5 +55,5 @@ def heartbeat(lease_seconds: float | None = None) -> bool:
     finally:
         connection.close()
     if not extended:
-        raise LeaseLost(f"Lease on {delivery.claim.envelope.name} was taken over.")
+        raise LeaseLost(f"Lease on {delivery.claim.envelope.name} was lost.")
     return True

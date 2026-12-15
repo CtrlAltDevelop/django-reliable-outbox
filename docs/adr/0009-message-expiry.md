@@ -26,5 +26,9 @@ anyway is wrong, and so is letting it block the messages behind it.
 
 - A message can be lost on purpose: nothing retries past `expires_at`.
 - If a lease lapses on an expired message while its stale worker is still
-  running, the next message of the key may start alongside it.
+  running, the next message of the key may start alongside it. That worker's
+  acknowledgement and `heartbeat()` are then refused, so its database writes
+  roll back instead of landing after the successor's, and the sweep cancels the
+  message. Effects outside the database have still happened. This holds for any
+  keyed message, whether or not a successor exists.
 - Workers older than this release ignore `expires_at` and deliver anyway.
