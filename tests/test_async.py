@@ -41,6 +41,13 @@ async def async_slow() -> None:
     await asyncio.sleep(5)
 
 
+@job(name="tests.async_cancels", retries=0)
+async def cancels_itself() -> None:
+    task = asyncio.ensure_future(asyncio.sleep(5))
+    task.cancel()
+    await task
+
+
 def test_async_handler_is_awaited_and_commits_with_the_ack() -> None:
     publish("async.event", {})
     drain()
@@ -111,3 +118,13 @@ def test_idempotent_async_handler_runs_inside_the_inbox_transaction() -> None:
         wrapped(envelope)
     assert not InboxMessage.objects.exists()
     assert not Handled.objects.exists()
+
+
+def test_a_cancelled_error_is_an_ordinary_failure_not_the_death_of_the_worker() -> None:
+    cancels_itself.enqueue()
+
+    Worker().run(burst=True)
+
+    message = OutboxMessage.objects.get()
+    assert (message.status, message.attempts) == (Status.DEAD, 1)
+    assert "CancelledError" in message.last_error

@@ -48,7 +48,8 @@ All notable changes to this project are documented here. The format follows
 - `async def` handlers, jobs and destinations are now actually run. Before, the
   coroutine was never awaited and the message was still marked delivered. They
   run inside the acknowledgement transaction like synchronous code, and an async
-  job's `timeout` is enforced on any thread.
+  job's `timeout` is enforced on any thread. A `CancelledError` from inside one
+  is an ordinary failure, not the end of the worker.
 
 ## [0.2.3] - 2026-12-08
 

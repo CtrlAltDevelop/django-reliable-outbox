@@ -25,6 +25,10 @@ def resolve(result: Any, *, timeout: float | None = None, label: str = "") -> An
         try:
             async with asyncio.timeout(timeout) as limit:
                 return await result
+        except asyncio.CancelledError as exc:
+            # A BaseException would slip past the worker's failure handling and
+            # kill its thread, again on every redelivery.
+            raise RuntimeError(f"{label or 'Coroutine'} raised CancelledError.") from exc
         except TimeoutError as exc:
             if not limit.expired():
                 raise  # the code's own TimeoutError
