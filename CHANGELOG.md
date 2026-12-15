@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
 - `heartbeat()` extends the lease of the running message, so long handlers and
@@ -150,7 +152,10 @@ All notable changes to this project are documented here. The format follows
   `message_dead_lettered` signals for metrics.
 - Typed, validated settings under `RELIABLE_OUTBOX`; `py.typed`.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.1.0...v0.1.1
