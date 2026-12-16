@@ -5,7 +5,7 @@ description = "Transactional outbox and reliable background jobs for Django on P
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
-authors = [{ name = "Mohammad Zarif", email = "m.zarif1996@gmail.com" }]
+authors = [{ name = "Mohammad Zarif", email = "contact@ctrlaltdev.me" }]
 requires-python = ">=3.12"
 keywords = ["django", "outbox", "transactional-outbox", "background-jobs", "postgresql", "queue"]
 classifiers = [
