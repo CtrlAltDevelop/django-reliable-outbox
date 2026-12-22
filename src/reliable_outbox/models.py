@@ -146,3 +146,48 @@ class InboxMessage(models.Model):
 
     def __str__(self) -> str:
         return f"{self.consumer}: {self.message_id}"
+
+
+class ScheduleState(models.Model):
+    """When a ``SCHEDULES`` entry is next due; its row lock elects who enqueues."""
+
+    name = models.CharField(max_length=100, primary_key=True)
+    spec = models.CharField(max_length=200)
+    next_run_at = models.DateTimeField()
+    last_run_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ClaimPause(models.Model):
+    """A job/event name or destination that workers must not claim."""
+
+    class Scope(models.TextChoices):
+        NAME = "name", "Name"
+        DESTINATION = "destination", "Destination"
+
+    scope = models.CharField(max_length=11, choices=Scope.choices)
+    value = models.CharField(max_length=255)
+    paused_at = models.DateTimeField(db_default=Now())
+    paused_by = models.CharField(max_length=150, blank=True)
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["scope", "value"], name="outbox_pause_unique")
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.scope}: {self.value}"
+
+
+class NameLimitState(models.Model):
+    """The lock and token bucket behind a ``LIMITS`` entry."""
+
+    name = models.CharField(max_length=255, primary_key=True)
+    tokens = models.FloatField()
+    updated_at = models.DateTimeField()
+
+    def __str__(self) -> str:
+        return self.name

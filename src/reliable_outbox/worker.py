@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from django.db import Error, connections, transaction
 from django.utils import timezone
 
-from . import queries
+from . import limits, queries, schedules
 from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
@@ -87,6 +87,7 @@ class Worker:
             raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
         self.stop_event = stop_event or threading.Event()
         self._next_expiry_sweep = 0.0
+        self._turn = 0
         self._waiter = make_waiter(
             self.alias, self.stop_event, notify=config.NOTIFY if notify is None else notify
         )
@@ -123,12 +124,14 @@ class Worker:
 
     def run_once(self) -> int:
         """Claim one batch and process it. Returns how many messages were run."""
-        self._sweep_expired()
+        self._housekeeping()
         # Measured from before the claim, so our idea of the deadline is never
         # later than the database's.
         deadline = time.monotonic() + self.lease_seconds
-        batch = queries.claim(
+        self._turn += 1
+        batch = limits.claim_batch(
             self.alias,
+            turn=self._turn,
             worker=self.name,
             limit=self.batch_size,
             lease_seconds=self.lease_seconds,
@@ -149,7 +152,7 @@ class Worker:
             self.process(claim)
         return len(batch)
 
-    def _sweep_expired(self) -> None:
+    def _housekeeping(self) -> None:
         # Claims already skip expired rows; this only records them as cancelled,
         # so once per poll interval is plenty.
         if time.monotonic() < self._next_expiry_sweep:
@@ -157,6 +160,7 @@ class Worker:
         self._next_expiry_sweep = time.monotonic() + self.poll_interval
         if count := queries.expire(self.alias):
             logger.info("Cancelled %d expired message(s)", count)
+        schedules.run_due(self.alias)
 
     def process(self, claim: Claim) -> None:
         started = time.monotonic()

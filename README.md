@@ -390,6 +390,47 @@ with transaction.atomic():
 `inbox.claim` refuses to run outside a transaction, where the record would
 commit before the work it guards.
 
+### Schedules
+
+```python
+RELIABLE_OUTBOX = {
+    "SCHEDULES": {
+        "nightly-report": {"job": "reports.jobs.build", "cron": "0 3 * * *"},  # UTC
+        "ping": {"event": "system.ping", "every": 60},                         # seconds
+    }
+}
+```
+
+Workers enqueue each due entry once, however many run. An entry takes `job`
+with optional `args`/`kwargs`, or `event` with optional `payload`. Runs missed
+while every worker was down collapse into one, and timing is only as fine as
+`POLL_INTERVAL` and the length of a batch.
+
+### Pausing and limits
+
+```bash
+python manage.py outbox_pause --name billing.charge --reason "provider down"
+python manage.py outbox_pause --destination partner
+python manage.py outbox_pause                              # list pauses
+python manage.py outbox_resume --name billing.charge
+```
+
+A paused message waits, still holding its `key` and counted as ready by
+`outbox_stats`. A batch already claimed finishes.
+
+```python
+RELIABLE_OUTBOX = {"LIMITS": {"billing.charge": {"rate": "100/m", "concurrency": 2}}}
+```
+
+Both limits hold across all workers, for exact job or event names. `rate`
+(`/s`, `/m`, `/h`, `/d`) counts claims, retries included, as a token bucket:
+a burst of one period's worth, then that average. `concurrency` counts live
+leases, including messages waiting their turn in a claimed batch, so a handler
+that outlives its lease without `heartbeat()` is no longer counted. Every
+worker must run with the same settings, and `--burst` leaves rate-limited
+messages for later. A batch is ordered by priority, but limited and unlimited
+names take turns at filling it.
+
 ### Running workers
 
 ```bash
@@ -513,6 +554,8 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
 | `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
+| `SCHEDULES` | `{}` | Recurring jobs and events; see [Schedules](#schedules). |
+| `LIMITS` | `{}` | Per-name `rate` and `concurrency`; see [Pausing and limits](#pausing-and-limits). |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 

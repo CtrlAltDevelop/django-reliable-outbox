@@ -13,7 +13,7 @@ from django.db.models import Q, QuerySet
 from django.db.models.functions import Now
 
 from .conf import get_settings
-from .models import InboxMessage, OutboxMessage, Status
+from .models import ClaimPause, InboxMessage, OutboxMessage, Status
 from .waiting import notify
 
 
@@ -155,6 +155,55 @@ def cancel(
     if count:
         notify(alias)  # later messages of a cancelled key may now be due
     return count
+
+
+def _pause_target(name: str | None, destination: str | None) -> tuple[str, str]:
+    if (name is None) == (destination is None):
+        raise ValueError("Pass exactly one of name or destination.")
+    if name is not None:
+        if not name or len(name) > 255:
+            raise ValueError("name must be 1 to 255 characters.")
+        return ClaimPause.Scope.NAME, name
+    return ClaimPause.Scope.DESTINATION, destination or ""
+
+
+def pause(
+    *,
+    name: str | None = None,
+    destination: str | None = None,
+    by: str = "",
+    reason: str = "",
+    using: str | None = None,
+) -> None:
+    """Stop workers claiming this exact name or destination, until ``resume``.
+
+    Messages keep arriving and waiting; a paused one still holds its ``key``.
+    A batch already claimed finishes. Pausing twice is harmless.
+    """
+    scope, value = _pause_target(name, destination)
+    if destination is not None and destination not in get_settings().DESTINATIONS:
+        raise ValueError(f"Unknown outbox destination {destination!r}.")
+    ClaimPause.objects.using(using or get_settings().DATABASE).get_or_create(
+        scope=scope, value=value, defaults={"paused_by": by[:150], "reason": reason}
+    )
+
+
+def resume(
+    *, name: str | None = None, destination: str | None = None, using: str | None = None
+) -> bool:
+    """Undo ``pause``. False if it was not paused."""
+    scope, value = _pause_target(name, destination)
+    alias = using or get_settings().DATABASE
+    count, _ = ClaimPause.objects.using(alias).filter(scope=scope, value=value).delete()
+    if count:
+        notify(alias)
+    return bool(count)
+
+
+def paused(*, using: str | None = None) -> list[ClaimPause]:
+    """Everything currently paused."""
+    alias = using or get_settings().DATABASE
+    return list(ClaimPause.objects.using(alias).order_by("scope", "value"))
 
 
 @dataclass(frozen=True, slots=True)
