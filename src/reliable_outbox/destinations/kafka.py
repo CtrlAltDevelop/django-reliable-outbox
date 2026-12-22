@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any
 
 from reliable_outbox.envelope import Envelope
+
+# How long one poll() may block: another thread's poll can serve our callback.
+_POLL_SLICE = 0.05
 
 
 class KafkaDeliveryError(Exception):
@@ -17,8 +22,8 @@ class KafkaDestination:
     (passed to ``confluent_kafka.Producer``), optional ``flush_timeout``.
 
     The message key becomes the Kafka record key, so per-key order carries over
-    into partition order. Delivery is synchronous: ``deliver`` flushes and
-    waits for the broker's ack before the outbox row is marked delivered. That
+    into partition order. Delivery is synchronous: ``deliver`` waits for the
+    broker's ack of its own record before the outbox row is marked delivered. That
     is slower than fire-and-forget batching but it is the only way to know.
     Set ``enable.idempotence`` in ``config`` to stop producer retries from
     duplicating records within a session.
@@ -42,10 +47,12 @@ class KafkaDestination:
 
     def deliver(self, envelope: Envelope) -> None:
         errors: list[object] = []
+        done = threading.Event()
 
         def on_delivery(error: object, _record: object) -> None:
             if error is not None:
                 errors.append(error)
+            done.set()
 
         self._producer.produce(
             self.topic.format(name=envelope.name),
@@ -54,8 +61,13 @@ class KafkaDestination:
             headers={"message_id": str(envelope.message_id)},
             on_delivery=on_delivery,
         )
-        remaining = self._producer.flush(self.flush_timeout)
+        # Not flush(): it waits for every record in the shared producer, so other
+        # threads' records would delay us and could fail an already acked message.
+        deadline = time.monotonic() + self.flush_timeout
+        while not done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise KafkaDeliveryError(f"Kafka did not ack {envelope.message_id} in time")
+            self._producer.poll(min(remaining, _POLL_SLICE))
         if errors:
             raise KafkaDeliveryError(f"Kafka rejected {envelope.message_id}: {errors[0]}")
-        if remaining:
-            raise KafkaDeliveryError(f"Kafka did not ack {envelope.message_id} in time")

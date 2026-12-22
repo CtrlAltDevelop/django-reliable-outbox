@@ -185,10 +185,21 @@ def _write_unique(
                 .filter(_unleased())
                 .update(
                     payload=fields["payload"],
+                    destination=fields["destination"],
                     headers=fields["headers"],
                     priority=fields["priority"],
                     run_at=fields.get("run_at", Now()),
                     expires_at=fields["expires_at"],
+                    # A new call: it must not inherit the old one's failures. Clearing
+                    # the lapsed lease fences out a stale run of the old arguments,
+                    # which attempts alone no longer would once reset.
+                    attempts=0,
+                    max_attempts=fields["max_attempts"],
+                    backoff=fields["backoff"],
+                    locked_until=None,
+                    locked_by="",
+                    last_error="",
+                    last_traceback="",
                 )
             )
             if not replaced and not manager.filter(message_id=existing, status="pending").exists():
@@ -213,6 +224,8 @@ def publish(
     max_attempts: int | None = None,
     priority: int = 0,
     expires_at: datetime | None = None,
+    unique_key: str | None = None,
+    on_conflict: OnConflict = "skip",
     using: str | None = None,
 ) -> uuid.UUID:
     """Record an event, to be delivered only if the surrounding transaction commits.
@@ -223,6 +236,10 @@ def publish(
     claimed first, but never ahead of an older message of its own key. A message
     not delivered by ``expires_at`` is cancelled instead. Returns the ``message_id``
     consumers can deduplicate on.
+
+    ``unique_key`` allows one pending event of this type per key: a second call
+    returns the first one's id, or with ``on_conflict="replace"`` swaps in the
+    new payload and schedule (pass ``delay`` to debounce), unless it is running.
     """
     message = _event(
         event_type,
@@ -235,8 +252,54 @@ def publish(
         max_attempts=max_attempts,
         priority=priority,
         expires_at=expires_at,
+        unique_key=unique_key,
+        on_conflict=on_conflict,
     )
     return write_message(**message, using=using)
+
+
+def publish_fanout(
+    event_type: str,
+    payload: Any,
+    *,
+    destinations: Iterable[str],
+    key: str | None = None,
+    headers: Mapping[str, Any] | None = None,
+    run_at: datetime | None = None,
+    delay: timedelta | None = None,
+    max_attempts: int | None = None,
+    priority: int = 0,
+    expires_at: datetime | None = None,
+    using: str | None = None,
+) -> dict[str, uuid.UUID]:
+    """``publish`` one event to several destinations: all rows are written or none.
+
+    Each destination gets its own row, retried and dead-lettered on its own,
+    with its own ``message_id``. A ``key`` is shared, so the rows run one at a
+    time and a destination that is stuck holds the key for the others too.
+    Returns ``{destination: message_id}``.
+    """
+    if isinstance(destinations, str):
+        raise ValueError("destinations must be a list of names, not a string.")
+    targets = list(dict.fromkeys(destinations))
+    if not targets or not all(targets):
+        raise ValueError("destinations must be a non-empty list of names.")
+    events = [
+        _event(
+            event_type,
+            payload,
+            destination=target,
+            key=key,
+            headers=headers,
+            run_at=run_at,
+            delay=delay,
+            max_attempts=max_attempts,
+            priority=priority,
+            expires_at=expires_at,
+        )
+        for target in targets
+    ]
+    return dict(zip(targets, write_many(events, using=using), strict=True))
 
 
 def publish_many(
@@ -263,6 +326,8 @@ def _event(
     max_attempts: int | None = None,
     priority: int = 0,
     expires_at: datetime | None = None,
+    unique_key: str | None = None,
+    on_conflict: OnConflict = "skip",
 ) -> dict[str, Any]:
     if not event_type:
         raise ValueError("event_type must be a non-empty string.")
@@ -285,4 +350,6 @@ def _event(
         "backoff": config.BACKOFF,
         "priority": priority,
         "expires_at": expires_at,
+        "unique_key": unique_key,
+        "on_conflict": on_conflict,
     }

@@ -15,7 +15,7 @@ import json
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 
@@ -64,17 +64,30 @@ def _key(secret: str | bytes) -> bytes:
     return secret.encode() if isinstance(secret, str) else secret
 
 
-def sign(body: bytes, secret: str | bytes, *, timestamp: int | None = None) -> str:
-    """Return the value for the signature header."""
+Secrets = str | bytes | Sequence[str | bytes]
+
+
+def _secrets(secret: Secrets) -> list[bytes]:
+    items = [secret] if isinstance(secret, str | bytes) else list(secret)
+    if not items or not all(items):
+        raise ValueError("Webhook secret must not be empty.")
+    return [_key(item) for item in items]
+
+
+def _mac(body: bytes, key: bytes, timestamp: int) -> str:
+    return hmac.new(key, f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+
+
+def sign(body: bytes, secret: Secrets, *, timestamp: int | None = None) -> str:
+    """Return the value for the signature header: one ``v1`` per secret, in order."""
     t = int(time.time()) if timestamp is None else timestamp
-    mac = hmac.new(_key(secret), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
-    return f"t={t},v1={mac}"
+    return ",".join([f"t={t}", *(f"v1={_mac(body, key, t)}" for key in _secrets(secret))])
 
 
 def verify_signature(
     body: bytes,
     header: str,
-    secret: str | bytes,
+    secret: Secrets,
     *,
     tolerance: float = 300,
     now: float | None = None,
@@ -83,37 +96,41 @@ def verify_signature(
 
     ``body`` must be the raw request bytes, not re-serialised JSON. Returns
     False for a bad MAC, a malformed header, or a timestamp outside
-    ``tolerance`` seconds of ``now``.
+    ``tolerance`` seconds of ``now``. ``secret`` may be a list; any one matching
+    any signature is enough.
     """
     try:
-        parts = dict(item.split("=", 1) for item in header.split(","))
-        timestamp = int(parts["t"])
-        received = parts["v1"]
+        pairs = [item.split("=", 1) for item in header.split(",")]
+        timestamp = int(dict(pairs)["t"])
+        # Bytes, because compare_digest raises TypeError on non-ASCII str.
+        received = [v.encode(errors="replace") for k, v in pairs if k == "v1"]
     except (KeyError, ValueError):
         return False
     current = time.time() if now is None else now
     if abs(current - timestamp) > tolerance:
         return False
-    expected = sign(body, secret, timestamp=timestamp).partition("v1=")[2]
-    # Bytes, because compare_digest raises TypeError on non-ASCII str.
-    return hmac.compare_digest(expected.encode(), received.encode(errors="replace"))
+    expected = [_mac(body, key, timestamp).encode() for key in _secrets(secret)]
+    return any(hmac.compare_digest(e, r) for e in expected for r in received)
 
 
 class WebhookDestination:
-    """``OPTIONS``: ``url``, ``secret``, optional ``timeout`` (seconds) and ``headers``."""
+    """``OPTIONS``: ``url``, ``secret``, optional ``timeout`` (seconds) and ``headers``.
+
+    To rotate, set ``secret`` to ``[new, old]``: every request is signed with
+    both. Old last, because receivers on 0.3 read only the last signature.
+    """
 
     def __init__(
         self,
         *,
         url: str,
-        secret: str | bytes,
+        secret: Secrets,
         timeout: float = 10.0,
         headers: Mapping[str, str] | None = None,
     ) -> None:
         if not url.startswith(("https://", "http://")):
             raise ValueError("Webhook url must be http(s).")
-        if not secret:
-            raise ValueError("Webhook secret must not be empty.")
+        _secrets(secret)  # reject an empty one at startup
         self.url = url
         self._secret = secret
         self.timeout = timeout

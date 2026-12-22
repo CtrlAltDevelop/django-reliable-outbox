@@ -5,7 +5,7 @@ from django.core.management import call_command
 from django.db import transaction
 from django.test import override_settings
 
-from reliable_outbox import handler, handlers, publish
+from reliable_outbox import handler, handlers, publish, queries
 from reliable_outbox.handlers import handlers_for
 from reliable_outbox.models import OutboxMessage, Status
 from reliable_outbox.worker import Worker, default_worker_name
@@ -132,3 +132,21 @@ def test_worker_names_identify_host_process_and_slot() -> None:
 def test_worker_rejects_options_that_would_break_claims(options: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="must be"):
         Worker(**options)  # type: ignore[arg-type]
+
+
+def test_nul_byte_in_an_error_is_still_recorded() -> None:
+    message = make_messages(1, max_attempts=1)[0]
+    worker = Worker()
+    (claim,) = queries.claim("default", worker=worker.name, limit=1, lease_seconds=60)
+
+    worker._handle_failure(claim, RuntimeError("bad \x00 byte \ud800"))
+
+    message.refresh_from_db()
+    assert message.status == Status.DEAD
+    assert "bad \\x00 byte \\ud800" in message.last_error
+
+
+@pytest.mark.parametrize("option", ["batch_size", "lease_seconds", "poll_interval"])
+def test_zero_worker_option_is_rejected(option: str) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        Worker(**{option: 0})  # type: ignore[arg-type]

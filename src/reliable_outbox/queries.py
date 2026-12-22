@@ -15,9 +15,10 @@ from django.db import connections
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from .envelope import Envelope
-from .models import OutboxMessage
+from .models import ClaimPause, OutboxMessage
 
 TABLE = OutboxMessage._meta.db_table
+PAUSES = ClaimPause._meta.db_table
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,7 @@ class Claim:
     envelope: Envelope
     expires_in: float | None = None
     """Seconds left, by the database clock, when the message was claimed."""
+    priority: int = 0
 
 
 # A keyed message is claimable only while no older message with the same key
@@ -48,6 +50,9 @@ WITH claimable AS (
       AND m.run_at <= now()
       AND (m.expires_at IS NULL OR m.expires_at > now())
       AND (m.locked_until IS NULL OR m.locked_until < now()){filters}
+      -- Arrays, so the pauses are read once rather than joined per row.
+      AND m.name <> ALL (ARRAY(SELECT value FROM {pauses} WHERE scope = 'name'))
+      AND m.destination <> ALL (ARRAY(SELECT value FROM {pauses} WHERE scope = 'destination'))
       AND (m.key IS NULL OR NOT EXISTS (
             SELECT 1 FROM {table} AS e
             WHERE e.key = m.key AND e.id < m.id AND e.status IN ({blocking})
@@ -134,6 +139,8 @@ def claim(
     lease_seconds: float,
     block_on_dead: bool = True,
     only: ClaimFilter = NO_FILTER,
+    name: str | None = None,
+    skip: list[str] | None = None,
 ) -> list[Claim]:
     """Lease up to ``limit`` due messages to ``worker``: highest priority, then oldest.
 
@@ -143,8 +150,14 @@ def claim(
     time still runs out of attempts instead of looping forever.
     """
     filters, params = only.sql()
+    if name is not None:
+        filters += "\n      AND m.name = %(one_name)s"
+        params["one_name"] = name
+    if skip:
+        filters += "\n      AND m.name <> ALL(%(skip)s)"
+        params["skip"] = skip
     blocking = _BLOCK_ON_DEAD if block_on_dead else _SKIP_DEAD
-    sql = _CLAIM.format(table=TABLE, blocking=blocking, filters=filters)
+    sql = _CLAIM.format(table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters)
     params.update(limit=limit, lease=lease_seconds, worker=worker)
     with connections[alias].cursor() as cursor:
         cursor.execute(sql, params)
@@ -161,6 +174,7 @@ def claim(
             destination=row[3],
             backoff=row[4],
             expires_in=row[13],
+            priority=row[12],
             envelope=Envelope(
                 message_id=row[5],
                 kind=row[2],
@@ -194,6 +208,11 @@ _HOLDS_KEY = (
 
 def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
     return {"id": claim.id, "attempts": claim.attempts, "worker": worker}
+
+
+def _storable(text: str) -> str:
+    """PostgreSQL text holds neither NUL nor lone surrogates; error messages may."""
+    return text.replace("\x00", "\\x00").encode(errors="backslashreplace").decode()
 
 
 def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
@@ -262,7 +281,12 @@ def schedule_retry(
                 last_traceback = %(traceback)s
             WHERE {_FENCE}
             """,
-            {"delay": delay, "error": error, "traceback": traceback, **_fence(claim, worker)},
+            {
+                "delay": delay,
+                "error": _storable(error),
+                "traceback": _storable(traceback),
+                **_fence(claim, worker),
+            },
         )
         return bool(cursor.rowcount == 1)
 
@@ -286,7 +310,11 @@ def mark_dead(alias: str, claim: Claim, *, worker: str, error: str, traceback: s
                 last_traceback = %(traceback)s
             WHERE {_FENCE}
             """,
-            {"error": error, "traceback": traceback, **_fence(claim, worker)},
+            {
+                "error": _storable(error),
+                "traceback": _storable(traceback),
+                **_fence(claim, worker),
+            },
         )
         return bool(cursor.rowcount == 1)
 

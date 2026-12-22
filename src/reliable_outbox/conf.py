@@ -8,6 +8,8 @@ of mistake that only shows up as duplicate deliveries in production.
 from __future__ import annotations
 
 import dataclasses
+import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cache
@@ -18,6 +20,8 @@ from django.conf import settings as django_settings
 from django.core.exceptions import ImproperlyConfigured
 from django.core.signals import setting_changed
 from django.dispatch import receiver
+
+from .cron import Cron
 
 Backoff = Literal["exponential", "fixed"]
 BACKOFF_STRATEGIES: tuple[str, ...] = get_args(Backoff)
@@ -53,6 +57,30 @@ class DestinationConfig:
 
     backend: str
     options: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleConfig:
+    """One entry of ``SCHEDULES``."""
+
+    spec: str
+    every: float | None = None
+    cron: Cron | None = None
+    job: str | None = None
+    event: str | None = None
+    args: tuple[Any, ...] = ()
+    kwargs: Mapping[str, Any] = field(default_factory=dict)
+    payload: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class LimitConfig:
+    """One entry of ``LIMITS``: at most ``count`` claims per ``per`` seconds,
+    and at most ``concurrency`` leased at once."""
+
+    count: int | None = None
+    per: float | None = None
+    concurrency: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +123,12 @@ class OutboxSettings:
     TRACING: bool = False
     """Carry the OpenTelemetry trace context from publish to delivery (needs the
     ``opentelemetry`` extra)."""
+
+    SCHEDULES: Mapping[str, ScheduleConfig] = field(default_factory=dict)
+    """Name → ``{"job" or "event": ..., "every": seconds or "cron": "..."}``."""
+
+    LIMITS: Mapping[str, LimitConfig] = field(default_factory=dict)
+    """Job or event name → ``{"rate": "10/m", "concurrency": 2}``."""
 
     RETENTION_HOURS: float = 24.0 * 7
     AUTODISCOVER: tuple[str, ...] = ("jobs", "outbox_handlers")
@@ -162,6 +196,82 @@ def _routes(
     return tuple(routes)
 
 
+_NAME_MAX = 100  # ScheduleState.name
+_PERIODS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _entries(setting: str, raw: object, allowed: set[str]) -> list[tuple[str, Mapping[str, Any]]]:
+    if not isinstance(raw, Mapping):
+        raise ImproperlyConfigured(f"{SETTING_NAME}[{setting!r}] must be a mapping.")
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not name or not isinstance(entry, Mapping):
+            raise ImproperlyConfigured(f"{SETTING_NAME}[{setting!r}] maps names to mappings.")
+        if unknown := sorted(set(entry) - allowed):
+            raise ImproperlyConfigured(
+                f"{SETTING_NAME}[{setting!r}][{name!r}] has unknown key(s): {unknown}."
+            )
+    return list(raw.items())
+
+
+def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
+    where = f"{SETTING_NAME}['SCHEDULES'][{name!r}]"
+    job, event = entry.get("job"), entry.get("event")
+    every, cron = entry.get("every"), entry.get("cron")
+    if len(name) > _NAME_MAX:
+        raise ImproperlyConfigured(f"{where}: the name is over {_NAME_MAX} characters.")
+    if (
+        (job is None) == (event is None)
+        or not isinstance(job or event, str)
+        or (not job and not event)
+    ):
+        raise ImproperlyConfigured(f"{where} needs exactly one of 'job' or 'event'.")
+    if (every is None) == (cron is None):
+        raise ImproperlyConfigured(f"{where} needs exactly one of 'every' or 'cron'.")
+    args, kwargs = entry.get("args", ()), entry.get("kwargs", {})
+    if not isinstance(args, list | tuple) or not isinstance(kwargs, Mapping):
+        raise ImproperlyConfigured(f"{where}: 'args' is a list and 'kwargs' a mapping.")
+    parsed = None
+    if cron is None:
+        if (
+            isinstance(every, bool)
+            or not isinstance(every, int | float)
+            or not math.isfinite(every)
+            or every < 1
+        ):
+            raise ImproperlyConfigured(f"{where}['every'] must be at least 1 (seconds).")
+    else:
+        try:
+            parsed = Cron.parse(str(cron))
+        except ValueError as exc:
+            raise ImproperlyConfigured(f"{where}['cron']: {exc}") from exc
+    spec = f"every={float(every)}" if every is not None else f"cron={cron}"
+    return ScheduleConfig(
+        spec=spec[:200],
+        every=None if every is None else float(every),
+        cron=parsed,
+        job=job,
+        event=event,
+        args=tuple(args),
+        kwargs=dict(kwargs),
+        payload=entry.get("payload", {}),
+    )
+
+
+def _limit(name: str, entry: Mapping[str, Any]) -> LimitConfig:
+    where = f"{SETTING_NAME}['LIMITS'][{name!r}]"
+    rate, concurrency = entry.get("rate"), entry.get("concurrency")
+    if rate is None and concurrency is None:
+        raise ImproperlyConfigured(f"{where} needs 'rate' or 'concurrency'.")
+    if concurrency is not None:
+        _positive("LIMITS", concurrency, integer=True)
+    if rate is None:
+        return LimitConfig(concurrency=concurrency)
+    match = re.fullmatch(r"([1-9][0-9]*)/([smhd])", str(rate))
+    if match is None:
+        raise ImproperlyConfigured(f"{where}['rate'] looks like '10/s', '100/m' or '5/h'.")
+    return LimitConfig(int(match[1]), _PERIODS[match[2]], concurrency)
+
+
 def _validate_scalars(values: dict[str, Any]) -> None:
     """Check the plain numeric, boolean and choice settings in place."""
     for name in ("BATCH_SIZE", "MAX_ATTEMPTS"):
@@ -216,6 +326,15 @@ def load(raw: Mapping[str, Any] | None) -> OutboxSettings:
     if "ROUTES" in values:
         destinations = values.get("DESTINATIONS", OutboxSettings().DESTINATIONS)
         values["ROUTES"] = _routes(values["ROUTES"], destinations)
+
+    if "SCHEDULES" in values:
+        keys = {"job", "event", "every", "cron", "args", "kwargs", "payload"}
+        values["SCHEDULES"] = MappingProxyType(
+            {n: _schedule(n, e) for n, e in _entries("SCHEDULES", values["SCHEDULES"], keys)}
+        )
+    if "LIMITS" in values:
+        entries = _entries("LIMITS", values["LIMITS"], {"rate", "concurrency"})
+        values["LIMITS"] = MappingProxyType({n: _limit(n, e) for n, e in entries})
 
     loaded = OutboxSettings(**values)
     if loaded.BACKOFF_MAX_SECONDS < loaded.BACKOFF_BASE_SECONDS:

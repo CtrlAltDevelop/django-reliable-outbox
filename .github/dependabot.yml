@@ -3,7 +3,10 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    assignees:
+      - CtrlAltDevelop
     directory: "/"
+    target-branch: develop
     schedule:
       interval: weekly
     groups:
@@ -11,7 +14,10 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: uv
+    assignees:
+      - CtrlAltDevelop
     directory: "/"
+    target-branch: develop
     schedule:
       interval: weekly
     groups:

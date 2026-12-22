@@ -6,6 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+Run `migrate` (0010 and 0011) before upgrading workers.
+
+### Added
+
+- `SCHEDULES`: recurring jobs and events, by cron (UTC) or interval, enqueued
+  once however many workers run (ADR 0010).
+- `outbox_pause` / `outbox_resume` and `operations.pause()` / `resume()`, by job
+  or event name or by destination.
+- `LIMITS`: per-name `rate` and `concurrency` across all workers (ADR 0010).
+- `publish_fanout()`: one event to several destinations, atomically.
+- `publish(..., unique_key=, on_conflict=)` to deduplicate or debounce events.
+- `outbox_replay` and `operations.replay()` queue delivered messages again.
+- `outbox_worker --max-messages` / `--max-runtime` to recycle processes.
+- `outbox_worker --heartbeat-file` and the `outbox_health` command.
+- Webhook secret rotation: `secret` may be a list, each one signing the request.
+
+### Changed
+
+- A new claim index also carries `run_at`, so not-yet-due messages cost less to
+  skip; `stats()` counts each status through an index; `created_at` is indexed
+  for the admin. Migration `0010` builds these `CONCURRENTLY`.
+- `on_conflict="replace"` now starts the message over: attempts and last error
+  are reset, a lapsed lease is cleared, and an event's destination follows.
+- The Kafka destination waits with `poll()` for its own record instead of
+  `flush()`. A custom `producer` object needs a `poll(timeout)` method.
+
+### Fixed
+
+- A NUL byte or lone surrogate in an error message no longer stops the failure
+  from being recorded.
+- `Worker(batch_size=0)`, `lease_seconds=0` and `poll_interval=0` (and the
+  command's options) raise instead of silently using the settings.
+- The admin requeue action no longer reports a negative skipped count under a
+  status filter.
+- Kafka no longer reports an acked message as failed because another thread's
+  record was still queued.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

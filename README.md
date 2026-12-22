@@ -1,14 +1,19 @@
 # django-reliable-outbox
 
-[![CI](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml/badge.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://ctrlaltdev.me/django-reliable-outbox/">
+    <img src="https://img.shields.io/badge/WEBSITE-Take_the_tour-0175C2?style=for-the-badge&logo=django&logoColor=white&labelColor=0F172A" alt="Website: take the tour" height="44">
+  </a>
+</p>
+
+[![CI](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/django-reliable-outbox.svg)](https://pypi.org/project/django-reliable-outbox/)
+[![downloads](https://img.shields.io/pypi/dm/django-reliable-outbox)](https://pypistats.org/packages/django-reliable-outbox)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/blob/main/LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![Django](https://img.shields.io/badge/django-6.1-green)
-![PostgreSQL](https://img.shields.io/badge/postgresql-15%20%7C%2016%20%7C%2017-336791)
-[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits)
-
-**[→ Landing page](https://ctrlaltdevelop.github.io/django-reliable-outbox/)**
+![PostgreSQL](https://img.shields.io/badge/postgresql-tested%20on%2019-336791)
+[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox/main)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits/main)
 
 A transactional outbox and reliable background jobs for Django on PostgreSQL.
 Publish an event or enqueue a job **in the same transaction** as the data it's
@@ -160,6 +165,11 @@ Ids are returned in order, and that is the per-key order. `unique_key` behaves
 as for one call after another; each such item costs its own round trips, and two
 transactions bulk-enqueueing the same unique keys in opposite order can
 deadlock (PostgreSQL aborts one).
+
+`publish(..., unique_key="user-7")` keeps one pending event per type and key;
+add `on_conflict="replace", delay=...` to debounce. To send one event to several
+destinations, each retried on its own, use
+`publish_fanout(event_type, payload, destinations=["default", "audit"])`.
 
 ### Jobs
 
@@ -359,6 +369,11 @@ back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
 sure `MAX_ATTEMPTS` and the backoff cap together outlast the outages you
 expect, or the oldest messages will be dead-lettered and need a requeue.
 
+To rotate a webhook secret, set `"secret": [new, old]`: requests carry one
+signature per secret. Move receivers to the new secret, then drop the old one.
+`verify_signature` accepts a list too; keep the old secret last, since 0.3
+receivers read only the last signature.
+
 ### Inbox: deduplicating on the consumer side
 
 At-least-once means consumers see duplicates. Record the `message_id` in the
@@ -380,6 +395,47 @@ with transaction.atomic():
 `inbox.claim` refuses to run outside a transaction, where the record would
 commit before the work it guards.
 
+### Schedules
+
+```python
+RELIABLE_OUTBOX = {
+    "SCHEDULES": {
+        "nightly-report": {"job": "reports.jobs.build", "cron": "0 3 * * *"},  # UTC
+        "ping": {"event": "system.ping", "every": 60},                         # seconds
+    }
+}
+```
+
+Workers enqueue each due entry once, however many run. An entry takes `job`
+with optional `args`/`kwargs`, or `event` with optional `payload`. Runs missed
+while every worker was down collapse into one, and timing is only as fine as
+`POLL_INTERVAL` and the length of a batch.
+
+### Pausing and limits
+
+```bash
+python manage.py outbox_pause --name billing.charge --reason "provider down"
+python manage.py outbox_pause --destination partner
+python manage.py outbox_pause                              # list pauses
+python manage.py outbox_resume --name billing.charge
+```
+
+A paused message waits, still holding its `key` and counted as ready by
+`outbox_stats`. A batch already claimed finishes.
+
+```python
+RELIABLE_OUTBOX = {"LIMITS": {"billing.charge": {"rate": "100/m", "concurrency": 2}}}
+```
+
+Both limits hold across all workers, for exact job or event names. `rate`
+(`/s`, `/m`, `/h`, `/d`) counts claims, retries included, as a token bucket:
+a burst of one period's worth, then that average. `concurrency` counts live
+leases, including messages waiting their turn in a claimed batch, so a handler
+that outlives its lease without `heartbeat()` is no longer counted. Every
+worker must run with the same settings, and `--burst` leaves rate-limited
+messages for later. A batch is ordered by priority, but limited and unlimited
+names take turns at filling it.
+
 ### Running workers
 
 ```bash
@@ -393,6 +449,19 @@ coordinate through row locks alone. On SIGTERM or SIGINT (SIGBREAK on Windows)
 a worker finishes the message in hand, returns the unstarted rest of its batch
 to the queue and exits. A second signal stops it immediately; the leases of
 anything in flight then expire and those messages are retried.
+
+To recycle a long-lived process or let an orchestrator check it:
+
+```bash
+python manage.py outbox_worker --max-messages 10000 --max-runtime 3600   # then exit 0
+python manage.py outbox_worker --heartbeat-file /tmp/outbox.beat
+python manage.py outbox_health --file /tmp/outbox.beat --max-age 60      # exit 2 if stale
+```
+
+The first thread to reach a limit stops the process, so run it under a
+supervisor that restarts it. With `--concurrency N` the files are `PATH.0` to
+`PATH.N-1`; pass each with `--file`. A handler longer than `--max-age` should
+call `heartbeat()`.
 
 Dedicated workers take a slice of the queue (each option is repeatable):
 
@@ -443,6 +512,7 @@ python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retry
 python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
 python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
+python manage.py outbox_replay --name order.created --since 2026-01-01T00:00+00:00 [--dry-run]
 ```
 
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be
@@ -502,6 +572,8 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
 | `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
+| `SCHEDULES` | `{}` | Recurring jobs and events; see [Schedules](#schedules). |
+| `LIMITS` | `{}` | Per-name `rate` and `concurrency`; see [Pausing and limits](#pausing-and-limits). |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 

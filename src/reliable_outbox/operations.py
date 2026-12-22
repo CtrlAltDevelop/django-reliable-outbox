@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -13,7 +13,7 @@ from django.db.models import Q, QuerySet
 from django.db.models.functions import Now
 
 from .conf import get_settings
-from .models import InboxMessage, OutboxMessage, Status
+from .models import ClaimPause, InboxMessage, OutboxMessage, Status
 from .waiting import notify
 
 
@@ -46,6 +46,71 @@ def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | N
     if count:
         notify(alias)
     return count
+
+
+def replayable(
+    *,
+    name: str | None = None,
+    key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    using: str | None = None,
+) -> QuerySet[OutboxMessage]:
+    """Delivered rows matching every filter given; at least one is required.
+
+    ``since`` (inclusive) and ``until`` (exclusive) bound the delivery time.
+    """
+    if name is None and key is None and since is None and until is None:
+        raise ValueError("Say what to replay: name, key, since or until.")
+    for label, value in (("since", since), ("until", until)):
+        if value is not None and value.tzinfo is None:
+            raise ValueError(f"{label} must be timezone-aware.")
+    filters = {
+        "name": name,
+        "key": key,
+        "completed_at__gte": since,
+        "completed_at__lt": until,
+    }
+    return OutboxMessage.objects.using(using or get_settings().DATABASE).filter(
+        status=Status.DELIVERED, **{k: v for k, v in filters.items() if v is not None}
+    )
+
+
+def replay(
+    *,
+    name: str | None = None,
+    key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    using: str | None = None,
+) -> int:
+    """Send delivered messages again, as new copies at the back of the queue.
+
+    The originals are untouched. Copies keep their relative order, so per-key
+    order holds, but get new ``message_id``s (an inbox will not treat them as
+    duplicates); the original id is in the ``replay_of`` header. Expiry and
+    ``unique_key`` are not copied. Returns how many were queued.
+    """
+    alias = using or get_settings().DATABASE
+    rows = replayable(name=name, key=key, since=since, until=until, using=alias)
+    selected, params = rows.values("pk").query.get_compiler(alias).as_sql()
+    table = OutboxMessage._meta.db_table
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"""
+            INSERT INTO {table} (message_id, kind, name, payload, headers, key, destination,
+                priority, status, attempts, max_attempts, backoff, locked_by,
+                last_error, last_traceback)
+            SELECT gen_random_uuid(), kind, name, payload,
+                headers || jsonb_build_object('replay_of', message_id), key, destination,
+                priority, 'pending', 0, max_attempts, backoff, '', '', ''
+            FROM {table}
+            WHERE id IN ({selected})
+            ORDER BY id
+            """,
+            params,
+        )
+        return int(cursor.rowcount)
 
 
 def cancellable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
@@ -92,6 +157,55 @@ def cancel(
     return count
 
 
+def _pause_target(name: str | None, destination: str | None) -> tuple[str, str]:
+    if (name is None) == (destination is None):
+        raise ValueError("Pass exactly one of name or destination.")
+    if name is not None:
+        if not name or len(name) > 255:
+            raise ValueError("name must be 1 to 255 characters.")
+        return ClaimPause.Scope.NAME, name
+    return ClaimPause.Scope.DESTINATION, destination or ""
+
+
+def pause(
+    *,
+    name: str | None = None,
+    destination: str | None = None,
+    by: str = "",
+    reason: str = "",
+    using: str | None = None,
+) -> None:
+    """Stop workers claiming this exact name or destination, until ``resume``.
+
+    Messages keep arriving and waiting; a paused one still holds its ``key``.
+    A batch already claimed finishes. Pausing twice is harmless.
+    """
+    scope, value = _pause_target(name, destination)
+    if destination is not None and destination not in get_settings().DESTINATIONS:
+        raise ValueError(f"Unknown outbox destination {destination!r}.")
+    ClaimPause.objects.using(using or get_settings().DATABASE).get_or_create(
+        scope=scope, value=value, defaults={"paused_by": by[:150], "reason": reason}
+    )
+
+
+def resume(
+    *, name: str | None = None, destination: str | None = None, using: str | None = None
+) -> bool:
+    """Undo ``pause``. False if it was not paused."""
+    scope, value = _pause_target(name, destination)
+    alias = using or get_settings().DATABASE
+    count, _ = ClaimPause.objects.using(alias).filter(scope=scope, value=value).delete()
+    if count:
+        notify(alias)
+    return bool(count)
+
+
+def paused(*, using: str | None = None) -> list[ClaimPause]:
+    """Everything currently paused."""
+    alias = using or get_settings().DATABASE
+    return list(ClaimPause.objects.using(alias).order_by("scope", "value"))
+
+
 @dataclass(frozen=True, slots=True)
 class OutboxStats:
     ready: int
@@ -109,26 +223,32 @@ class OutboxStats:
 
 
 def stats(*, using: str | None = None) -> OutboxStats:
-    """A snapshot of the queue in one scan, cheap enough for a metrics scrape."""
+    """A snapshot of the queue in one statement, cheap enough for a metrics scrape.
+
+    Each status is counted through its own index, so finished rows are never
+    read from the table (the ``delivered`` count is still linear in them).
+    """
     alias = using or get_settings().DATABASE
     unleased = (
         "(locked_until IS NULL OR locked_until < now()) "
         "AND (expires_at IS NULL OR expires_at > now())"
     )
+    table = OutboxMessage._meta.db_table
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""
             SELECT
-                count(*) FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased}),
-                count(*) FILTER (WHERE status = 'pending' AND locked_until >= now()),
-                count(*) FILTER (WHERE status = 'pending' AND run_at > now() AND {unleased}),
-                count(*) FILTER (WHERE status = 'pending' AND last_error <> ''),
-                count(*) FILTER (WHERE status = 'dead'),
-                count(*) FILTER (WHERE status = 'delivered'),
+                count(*) FILTER (WHERE run_at <= now() AND {unleased}),
+                count(*) FILTER (WHERE locked_until >= now()),
+                count(*) FILTER (WHERE run_at > now() AND {unleased}),
+                count(*) FILTER (WHERE last_error <> ''),
+                (SELECT count(*) FROM {table} WHERE status = 'dead'),
+                (SELECT count(*) FROM {table} WHERE status = 'delivered'),
                 extract(epoch FROM now() - min(run_at)
-                        FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased})),
-                count(*) FILTER (WHERE status = 'cancelled')
-            FROM {OutboxMessage._meta.db_table}
+                        FILTER (WHERE run_at <= now() AND {unleased})),
+                (SELECT count(*) FROM {table} WHERE status = 'cancelled')
+            FROM {table}
+            WHERE status = 'pending'
             """
         )
         # An aggregate without GROUP BY always returns exactly one row.

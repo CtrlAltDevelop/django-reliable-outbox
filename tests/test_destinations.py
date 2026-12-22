@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -215,9 +216,17 @@ class FakeProducer:
         self.records.append({"topic": topic, **record})
         self._callbacks.append(record["on_delivery"])
 
-    def flush(self, timeout: float) -> int:
-        for callback in self._callbacks:
+    def poll(self, timeout: float) -> int:
+        if self.unflushed:
+            time.sleep(timeout)
+            return 0
+        callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
             callback(self.error, None)
+        return len(callbacks)
+
+    def flush(self, timeout: float) -> int:
+        self.poll(0)
         return self.unflushed
 
 
@@ -233,4 +242,30 @@ def test_kafka_produces_keyed_records_and_waits_for_the_ack() -> None:
 @pytest.mark.parametrize("producer", [FakeProducer(error="broker down"), FakeProducer(unflushed=1)])
 def test_kafka_without_an_ack_is_an_error(producer: FakeProducer) -> None:
     with pytest.raises(KafkaDeliveryError):
-        KafkaDestination(producer=producer).deliver(envelope(key=None))
+        KafkaDestination(producer=producer, flush_timeout=0.05).deliver(envelope(key=None))
+
+
+def test_kafka_is_not_failed_by_another_threads_unacked_record() -> None:
+    class Shared(FakeProducer):
+        def flush(self, timeout: float) -> int:
+            self.poll(0)
+            return 1  # another thread's record is still queued
+
+    KafkaDestination(producer=Shared()).deliver(envelope())
+
+
+def test_rotation_signs_with_both_secrets() -> None:
+    body = b"{}"
+    header = sign(body, ["new", "old"], timestamp=1_700_000_000)
+    for secret in ("new", "old", ["other", "new"]):
+        assert verify_signature(body, header, secret, now=1_700_000_000)
+    assert not verify_signature(body, header, "other", now=1_700_000_000)
+    # What a 0.3 receiver reads: the last signature, so the old secret goes last.
+    old_only = sign(body, "old", timestamp=1_700_000_000)
+    assert header.rsplit("v1=", 1)[1] == old_only.rsplit("v1=", 1)[1]
+
+
+@pytest.mark.parametrize("secret", ["", [], ["new", ""]])
+def test_empty_webhook_secret_is_rejected(secret: Any) -> None:
+    with pytest.raises(ValueError, match="secret"):
+        WebhookDestination(url="https://example.com", secret=secret)
