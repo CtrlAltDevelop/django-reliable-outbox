@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Django imports this package while it is still loading apps, before models
 # may be touched, so the public names are resolved on first use instead.
