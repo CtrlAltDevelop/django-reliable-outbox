@@ -92,9 +92,11 @@ class OutboxMessage(models.Model):
             # The claim query walks pending rows in (priority, id) order and stops
             # at LIMIT; without this partial index it would wade through every
             # delivered row.
+            # run_at trails so not-yet-due rows are skipped inside the index,
+            # without a heap visit each.
             models.Index(
-                fields=["-priority", "id"],
-                name="outbox_pending_prio_idx",
+                fields=["-priority", "id", "run_at"],
+                name="outbox_pending_claim_idx",
                 condition=models.Q(status="pending"),
             ),
             # Lets a worker filtering on --name skip the rest of the backlog.
@@ -116,6 +118,7 @@ class OutboxMessage(models.Model):
                 condition=models.Q(status__in=["pending", "dead"], key__isnull=False),
             ),
             models.Index(fields=["status", "completed_at"], name="outbox_completed_idx"),
+            models.Index(fields=["created_at"], name="outbox_created_idx"),  # admin dates
         ]
 
     def __str__(self) -> str:

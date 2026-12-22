@@ -109,26 +109,32 @@ class OutboxStats:
 
 
 def stats(*, using: str | None = None) -> OutboxStats:
-    """A snapshot of the queue in one scan, cheap enough for a metrics scrape."""
+    """A snapshot of the queue in one statement, cheap enough for a metrics scrape.
+
+    Each status is counted through its own index, so finished rows are never
+    read from the table (the ``delivered`` count is still linear in them).
+    """
     alias = using or get_settings().DATABASE
     unleased = (
         "(locked_until IS NULL OR locked_until < now()) "
         "AND (expires_at IS NULL OR expires_at > now())"
     )
+    table = OutboxMessage._meta.db_table
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""
             SELECT
-                count(*) FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased}),
-                count(*) FILTER (WHERE status = 'pending' AND locked_until >= now()),
-                count(*) FILTER (WHERE status = 'pending' AND run_at > now() AND {unleased}),
-                count(*) FILTER (WHERE status = 'pending' AND last_error <> ''),
-                count(*) FILTER (WHERE status = 'dead'),
-                count(*) FILTER (WHERE status = 'delivered'),
+                count(*) FILTER (WHERE run_at <= now() AND {unleased}),
+                count(*) FILTER (WHERE locked_until >= now()),
+                count(*) FILTER (WHERE run_at > now() AND {unleased}),
+                count(*) FILTER (WHERE last_error <> ''),
+                (SELECT count(*) FROM {table} WHERE status = 'dead'),
+                (SELECT count(*) FROM {table} WHERE status = 'delivered'),
                 extract(epoch FROM now() - min(run_at)
-                        FILTER (WHERE status = 'pending' AND run_at <= now() AND {unleased})),
-                count(*) FILTER (WHERE status = 'cancelled')
-            FROM {OutboxMessage._meta.db_table}
+                        FILTER (WHERE run_at <= now() AND {unleased})),
+                (SELECT count(*) FROM {table} WHERE status = 'cancelled')
+            FROM {table}
+            WHERE status = 'pending'
             """
         )
         # An aggregate without GROUP BY always returns exactly one row.
