@@ -196,6 +196,11 @@ def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
     return {"id": claim.id, "attempts": claim.attempts, "worker": worker}
 
 
+def _storable(text: str) -> str:
+    """PostgreSQL text holds neither NUL nor lone surrogates; error messages may."""
+    return text.replace("\x00", "\\x00").encode(errors="backslashreplace").decode()
+
+
 def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
     """Acknowledge a message. False means the lease was lost to another worker."""
     with connections[alias].cursor() as cursor:
@@ -262,7 +267,12 @@ def schedule_retry(
                 last_traceback = %(traceback)s
             WHERE {_FENCE}
             """,
-            {"delay": delay, "error": error, "traceback": traceback, **_fence(claim, worker)},
+            {
+                "delay": delay,
+                "error": _storable(error),
+                "traceback": _storable(traceback),
+                **_fence(claim, worker),
+            },
         )
         return bool(cursor.rowcount == 1)
 
@@ -286,7 +296,11 @@ def mark_dead(alias: str, claim: Claim, *, worker: str, error: str, traceback: s
                 last_traceback = %(traceback)s
             WHERE {_FENCE}
             """,
-            {"error": error, "traceback": traceback, **_fence(claim, worker)},
+            {
+                "error": _storable(error),
+                "traceback": _storable(traceback),
+                **_fence(claim, worker),
+            },
         )
         return bool(cursor.rowcount == 1)
 

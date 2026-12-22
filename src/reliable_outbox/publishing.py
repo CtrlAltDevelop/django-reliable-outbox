@@ -189,6 +189,16 @@ def _write_unique(
                     priority=fields["priority"],
                     run_at=fields.get("run_at", Now()),
                     expires_at=fields["expires_at"],
+                    # A new call: it must not inherit the old one's failures. Clearing
+                    # the lapsed lease fences out a stale run of the old arguments,
+                    # which attempts alone no longer would once reset.
+                    attempts=0,
+                    max_attempts=fields["max_attempts"],
+                    backoff=fields["backoff"],
+                    locked_until=None,
+                    locked_by="",
+                    last_error="",
+                    last_traceback="",
                 )
             )
             if not replaced and not manager.filter(message_id=existing, status="pending").exists():

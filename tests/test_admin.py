@@ -84,3 +84,27 @@ def test_requeue_action(admin_client_: Client) -> None:
 def test_inbox_changelist(admin_client_: Client) -> None:
     response = admin_client_.get(reverse("admin:reliable_outbox_inboxmessage_changelist"))
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("action", "status", "text"),
+    [
+        ("requeue_selected", "dead", b"Requeued 1 dead message(s)."),
+        ("cancel_selected", "pending", b"Cancelled 1 message(s)."),
+    ],
+)
+def test_action_counts_under_a_status_filter(
+    admin_client_: Client, action: str, status: str, text: bytes
+) -> None:
+    publish("test.permanent", {})
+    if status == "dead":
+        drain()
+    pk = OutboxMessage.objects.get().pk
+
+    response = admin_client_.post(
+        f"{reverse(CHANGELIST)}?status__exact={status}",
+        {"action": action, "_selected_action": [str(pk)]},
+        follow=True,
+    )
+    assert text in response.content
+    assert b"Skipped" not in response.content

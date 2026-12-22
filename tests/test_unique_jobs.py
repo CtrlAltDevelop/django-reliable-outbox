@@ -104,3 +104,16 @@ def test_replace_rewrites_a_delivered_twin_never() -> None:
     assert second != first
     delivered = OutboxMessage.objects.get(message_id=first)
     assert delivered.payload["args"] == [1]
+
+
+def test_replace_gives_the_new_call_a_fresh_set_of_attempts() -> None:
+    noted.enqueue_with(args=[1], unique_key="u")
+    OutboxMessage.objects.update(
+        attempts=3, max_attempts=4, last_error="boom", locked_by="gone", locked_until=Now()
+    )
+
+    noted.enqueue_with(args=[2], unique_key="u", on_conflict="replace")
+
+    row = OutboxMessage.objects.get()
+    assert (row.attempts, row.max_attempts) == (0, noted.max_attempts)
+    assert (row.last_error, row.locked_by, row.locked_until) == ("", "", None)

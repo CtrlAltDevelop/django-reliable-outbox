@@ -75,9 +75,9 @@ class Worker:
         config = get_settings()
         self.name = name or default_worker_name()
         self.alias = using or config.DATABASE
-        self.batch_size = batch_size or config.BATCH_SIZE
-        self.lease_seconds = lease_seconds or config.LEASE_SECONDS
-        self.poll_interval = poll_interval or config.POLL_INTERVAL
+        self.batch_size = config.BATCH_SIZE if batch_size is None else batch_size
+        self.lease_seconds = config.LEASE_SECONDS if lease_seconds is None else lease_seconds
+        self.poll_interval = config.POLL_INTERVAL if poll_interval is None else poll_interval
         if len(self.name) > _NAME_LIMIT:
             raise ValueError(f"Worker name must be at most {_NAME_LIMIT} characters.")
         if self.batch_size < 1 or self.lease_seconds <= 0 or self.poll_interval <= 0:

@@ -91,8 +91,10 @@ class OutboxMessageAdmin(OutboxAdminBase):
 
     @admin.action(description="Requeue selected dead messages", permissions=["requeue"])
     def requeue_selected(self, request: HttpRequest, queryset: QuerySet[OutboxMessage]) -> None:
+        # Counted first: under a status filter, requeued rows leave the queryset.
+        total = queryset.count()
         count = requeue(queryset)
-        skipped = queryset.count() - count
+        skipped = total - count
         text = f"Requeued {count} dead message(s)."
         if skipped:
             expired = queryset.filter(status=Status.DEAD, expires_at__lte=Now()).exists()
