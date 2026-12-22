@@ -47,6 +47,18 @@ class Command(BaseCommand):
         )
         parser.add_argument("--database", help="Database alias holding the outbox table.")
         parser.add_argument(
+            "--max-messages",
+            type=int,
+            help="Exit after a thread has run this many, for a supervisor to restart.",
+        )
+        parser.add_argument(
+            "--max-runtime", type=float, metavar="SECONDS", help="Exit after this long."
+        )
+        parser.add_argument(
+            "--heartbeat-file",
+            help="Touched while healthy; with --concurrency N, PATH.0 to PATH.N-1.",
+        )
+        parser.add_argument(
             "--burst", action="store_true", help="Exit once nothing is due instead of waiting."
         )
         parser.add_argument(
@@ -62,6 +74,7 @@ class Command(BaseCommand):
         if concurrency < 1:
             raise CommandError("--concurrency must be at least 1.")
 
+        beat = options["heartbeat_file"]
         stop = threading.Event()
         try:
             workers = [
@@ -76,6 +89,9 @@ class Command(BaseCommand):
                     names=options["names"],
                     destinations=options["destinations"],
                     exclude=options["exclude"],
+                    max_messages=options["max_messages"],
+                    max_runtime=options["max_runtime"],
+                    heartbeat_file=beat if not beat or concurrency == 1 else f"{beat}.{index}",
                 )
                 for index in range(concurrency)
             ]

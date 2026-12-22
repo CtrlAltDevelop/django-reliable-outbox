@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 from collections.abc import Iterable
+from pathlib import Path
 
 from django.db import Error, connections, transaction
 from django.utils import timezone
@@ -71,6 +72,9 @@ class Worker:
         names: Iterable[str] | None = None,
         destinations: Iterable[str] | None = None,
         exclude: Iterable[str] | None = None,
+        max_messages: int | None = None,
+        max_runtime: float | None = None,
+        heartbeat_file: str | Path | None = None,
     ) -> None:
         config = get_settings()
         self.name = name or default_worker_name()
@@ -82,6 +86,15 @@ class Worker:
             raise ValueError(f"Worker name must be at most {_NAME_LIMIT} characters.")
         if self.batch_size < 1 or self.lease_seconds <= 0 or self.poll_interval <= 0:
             raise ValueError("batch_size, lease_seconds and poll_interval must be positive.")
+        if max_messages is not None and max_messages < 1:
+            raise ValueError("max_messages must be positive.")
+        if max_runtime is not None and not max_runtime > 0:
+            raise ValueError("max_runtime must be positive.")
+        self.max_messages = max_messages
+        self.max_runtime = max_runtime
+        self.heartbeat_file = None if heartbeat_file is None else Path(heartbeat_file)
+        self._handled = 0
+        self._stop_at: float | None = None
         self.only = ClaimFilter(tuple(names or ()), tuple(destinations or ()), tuple(exclude or ()))
         if unknown := sorted(set(self.only.destinations) - set(config.DESTINATIONS)):
             raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
@@ -100,8 +113,15 @@ class Worker:
         self.stop_event.set()
 
     def run(self, *, burst: bool = False) -> None:
-        """Loop until stopped. With ``burst``, return as soon as nothing is due."""
+        """Loop until stopped. With ``burst``, return as soon as nothing is due.
+
+        Reaching ``max_messages`` or ``max_runtime`` sets ``stop_event``, so
+        workers sharing it stop too and the whole process can be replaced.
+        """
         logger.info("Worker %s started", self.name)
+        self._handled = 0
+        if self.max_runtime is not None:
+            self._stop_at = time.monotonic() + self.max_runtime
         try:
             while not self.stop_event.is_set():
                 try:
@@ -112,15 +132,37 @@ class Worker:
                     connections[self.alias].close()
                     self.stop_event.wait(self.poll_interval)
                     continue
+                self.beat()
+                if self._spent():
+                    logger.info("Worker %s reached its limit; recycling", self.name)
+                    self.stop_event.set()
+                    break
                 if processed:
                     continue
                 if burst:
                     break
-                self._waiter.wait(self.poll_interval)
+                wait = self.poll_interval
+                if self._stop_at is not None:
+                    wait = min(wait, max(self._stop_at - time.monotonic(), 0))
+                self._waiter.wait(wait)
         finally:
             self._waiter.close()
             connections[self.alias].close()
             logger.info("Worker %s stopped", self.name)
+
+    def beat(self) -> None:
+        """Touch the heartbeat file, which ``outbox_health`` checks."""
+        if self.heartbeat_file is None:
+            return
+        try:
+            self.heartbeat_file.touch()
+        except OSError:
+            logger.warning("Cannot write %s", self.heartbeat_file, exc_info=True)
+
+    def _spent(self) -> bool:
+        if self.max_messages is not None and self._handled >= self.max_messages:
+            return True
+        return self._stop_at is not None and time.monotonic() >= self._stop_at
 
     def run_once(self) -> int:
         """Claim one batch and process it. Returns how many messages were run."""
@@ -133,7 +175,9 @@ class Worker:
             self.alias,
             turn=self._turn,
             worker=self.name,
-            limit=self.batch_size,
+            limit=self.batch_size
+            if self.max_messages is None
+            else max(min(self.batch_size, self.max_messages - self._handled), 0),
             lease_seconds=self.lease_seconds,
             block_on_dead=self._block_on_dead,
             only=self.only,
@@ -141,7 +185,11 @@ class Worker:
         for index, claim in enumerate(batch):
             # Don't start a message on a lease that is about to lapse: another
             # worker could claim it mid-run. Give the rest back instead.
-            if self.stop_event.is_set() or deadline - time.monotonic() < self.lease_seconds / 2:
+            if (
+                self.stop_event.is_set()
+                or deadline - time.monotonic() < self.lease_seconds / 2
+                or self._spent()
+            ):
                 queries.release(self.alias, batch[index:], worker=self.name)
                 return index
             # The deadline less a whole lease is when the batch was claimed.
@@ -150,6 +198,8 @@ class Worker:
                 queries.release(self.alias, [claim], worker=self.name)
                 continue  # the next sweep cancels it
             self.process(claim)
+            self._handled += 1
+            self.beat()
         return len(batch)
 
     def _housekeeping(self) -> None:
@@ -165,7 +215,9 @@ class Worker:
     def process(self, claim: Claim) -> None:
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
-        token = current_delivery.set(Delivery(self.alias, claim, self.name, self.lease_seconds))
+        token = current_delivery.set(
+            Delivery(self.alias, claim, self.name, self.lease_seconds, self.beat)
+        )
         try:
             # The handler's own writes and the acknowledgement share one
             # transaction: either both commit or neither does.

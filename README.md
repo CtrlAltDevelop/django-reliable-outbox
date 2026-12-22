@@ -369,6 +369,11 @@ back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
 sure `MAX_ATTEMPTS` and the backoff cap together outlast the outages you
 expect, or the oldest messages will be dead-lettered and need a requeue.
 
+To rotate a webhook secret, set `"secret": [new, old]`: requests carry one
+signature per secret. Move receivers to the new secret, then drop the old one.
+`verify_signature` accepts a list too; keep the old secret last, since 0.3
+receivers read only the last signature.
+
 ### Inbox: deduplicating on the consumer side
 
 At-least-once means consumers see duplicates. Record the `message_id` in the
@@ -444,6 +449,19 @@ coordinate through row locks alone. On SIGTERM or SIGINT (SIGBREAK on Windows)
 a worker finishes the message in hand, returns the unstarted rest of its batch
 to the queue and exits. A second signal stops it immediately; the leases of
 anything in flight then expire and those messages are retried.
+
+To recycle a long-lived process or let an orchestrator check it:
+
+```bash
+python manage.py outbox_worker --max-messages 10000 --max-runtime 3600   # then exit 0
+python manage.py outbox_worker --heartbeat-file /tmp/outbox.beat
+python manage.py outbox_health --file /tmp/outbox.beat --max-age 60      # exit 2 if stale
+```
+
+The first thread to reach a limit stops the process, so run it under a
+supervisor that restarts it. With `--concurrency N` the files are `PATH.0` to
+`PATH.N-1`; pass each with `--file`. A handler longer than `--max-age` should
+call `heartbeat()`.
 
 Dedicated workers take a slice of the queue (each option is repeatable):
 

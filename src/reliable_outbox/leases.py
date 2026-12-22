@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -18,6 +19,7 @@ class Delivery:
     claim: Claim
     worker: str
     lease_seconds: float
+    alive: Callable[[], None] = lambda: None
 
 
 # A context variable, so it follows the code into async handlers and jobs.
@@ -56,4 +58,5 @@ def heartbeat(lease_seconds: float | None = None) -> bool:
         connection.close()
     if not extended:
         raise LeaseLost(f"Lease on {delivery.claim.envelope.name} was lost.")
+    delivery.alive()  # a long handler is still a healthy worker
     return True
