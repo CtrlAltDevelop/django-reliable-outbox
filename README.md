@@ -1,14 +1,19 @@
 # django-reliable-outbox
 
-[![CI](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml/badge.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://ctrlaltdev.me/django-reliable-outbox/">
+    <img src="https://img.shields.io/badge/WEBSITE-Take_the_tour-0175C2?style=for-the-badge&logo=django&logoColor=white&labelColor=0F172A" alt="Website: take the tour" height="44">
+  </a>
+</p>
+
+[![CI](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CtrlAltDevelop/django-reliable-outbox/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/django-reliable-outbox.svg)](https://pypi.org/project/django-reliable-outbox/)
+[![downloads](https://img.shields.io/pypi/dm/django-reliable-outbox)](https://pypistats.org/packages/django-reliable-outbox)
 [![license: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/blob/main/LICENSE)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![Django](https://img.shields.io/badge/django-6.1-green)
-![PostgreSQL](https://img.shields.io/badge/postgresql-15%20%7C%2016%20%7C%2017-336791)
-[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox.svg)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits)
-
-**[→ Landing page](https://ctrlaltdev.me/django-reliable-outbox/)**
+![PostgreSQL](https://img.shields.io/badge/postgresql-tested%20on%2019-336791)
+[![last commit](https://img.shields.io/github/last-commit/CtrlAltDevelop/django-reliable-outbox/main)](https://github.com/CtrlAltDevelop/django-reliable-outbox/commits/main)
 
 A transactional outbox and reliable background jobs for Django on PostgreSQL.
 Publish an event or enqueue a job **in the same transaction** as the data it's
