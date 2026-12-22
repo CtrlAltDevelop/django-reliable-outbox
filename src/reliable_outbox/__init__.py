@@ -18,6 +18,7 @@ _EXPORTS = {
     "heartbeat": "reliable_outbox.leases",
     "job": "reliable_outbox.jobs",
     "publish": "reliable_outbox.publishing",
+    "publish_fanout": "reliable_outbox.publishing",
     "publish_many": "reliable_outbox.publishing",
 }
 
@@ -32,6 +33,7 @@ __all__ = [
     "inbox",
     "job",
     "publish",
+    "publish_fanout",
     "publish_many",
 ]
 
@@ -42,7 +44,7 @@ if TYPE_CHECKING:
     from .handlers import handler
     from .jobs import job
     from .leases import heartbeat
-    from .publishing import publish, publish_many
+    from .publishing import publish, publish_fanout, publish_many
 
 
 def __getattr__(name: str) -> Any:

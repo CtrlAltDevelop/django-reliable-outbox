@@ -166,6 +166,11 @@ as for one call after another; each such item costs its own round trips, and two
 transactions bulk-enqueueing the same unique keys in opposite order can
 deadlock (PostgreSQL aborts one).
 
+`publish(..., unique_key="user-7")` keeps one pending event per type and key;
+add `on_conflict="replace", delay=...` to debounce. To send one event to several
+destinations, each retried on its own, use
+`publish_fanout(event_type, payload, destinations=["default", "audit"])`.
+
 ### Jobs
 
 ```python
@@ -448,6 +453,7 @@ python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retry
 python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
 python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
+python manage.py outbox_replay --name order.created --since 2026-01-01T00:00+00:00 [--dry-run]
 ```
 
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be

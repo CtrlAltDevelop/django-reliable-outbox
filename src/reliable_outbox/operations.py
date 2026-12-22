@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -46,6 +46,71 @@ def requeue(messages: QuerySet[OutboxMessage] | Iterable[int], *, using: str | N
     if count:
         notify(alias)
     return count
+
+
+def replayable(
+    *,
+    name: str | None = None,
+    key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    using: str | None = None,
+) -> QuerySet[OutboxMessage]:
+    """Delivered rows matching every filter given; at least one is required.
+
+    ``since`` (inclusive) and ``until`` (exclusive) bound the delivery time.
+    """
+    if name is None and key is None and since is None and until is None:
+        raise ValueError("Say what to replay: name, key, since or until.")
+    for label, value in (("since", since), ("until", until)):
+        if value is not None and value.tzinfo is None:
+            raise ValueError(f"{label} must be timezone-aware.")
+    filters = {
+        "name": name,
+        "key": key,
+        "completed_at__gte": since,
+        "completed_at__lt": until,
+    }
+    return OutboxMessage.objects.using(using or get_settings().DATABASE).filter(
+        status=Status.DELIVERED, **{k: v for k, v in filters.items() if v is not None}
+    )
+
+
+def replay(
+    *,
+    name: str | None = None,
+    key: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    using: str | None = None,
+) -> int:
+    """Send delivered messages again, as new copies at the back of the queue.
+
+    The originals are untouched. Copies keep their relative order, so per-key
+    order holds, but get new ``message_id``s (an inbox will not treat them as
+    duplicates); the original id is in the ``replay_of`` header. Expiry and
+    ``unique_key`` are not copied. Returns how many were queued.
+    """
+    alias = using or get_settings().DATABASE
+    rows = replayable(name=name, key=key, since=since, until=until, using=alias)
+    selected, params = rows.values("pk").query.get_compiler(alias).as_sql()
+    table = OutboxMessage._meta.db_table
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"""
+            INSERT INTO {table} (message_id, kind, name, payload, headers, key, destination,
+                priority, status, attempts, max_attempts, backoff, locked_by,
+                last_error, last_traceback)
+            SELECT gen_random_uuid(), kind, name, payload,
+                headers || jsonb_build_object('replay_of', message_id), key, destination,
+                priority, 'pending', 0, max_attempts, backoff, '', '', ''
+            FROM {table}
+            WHERE id IN ({selected})
+            ORDER BY id
+            """,
+            params,
+        )
+        return int(cursor.rowcount)
 
 
 def cancellable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
