@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Search engines: canonical URL on the published web page.
+
 ## [0.4.0] - 2026-12-22
 
 Run `migrate` (0010 and 0011) before upgrading workers.
