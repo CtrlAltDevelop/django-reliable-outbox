@@ -18,7 +18,6 @@ function runScene(canvas) {
     0.1,
     100
   );
-  camera.position.set(0, 1.4, 11);
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -26,7 +25,27 @@ function runScene(canvas) {
     alpha: true,
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  // Fit the pipeline to the band above the headline: at most 46px per world unit,
+  // less when the screen is too narrow to hold all of it.
+  const PIPELINE_WIDTH = 14.6;
+  const eyebrow = document.querySelector(".eyebrow");
+  const topbar = document.querySelector(".topbar");
+  let distance = 11;
+  function layout() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    const pxPerUnit = Math.min(46, w / PIPELINE_WIDTH);
+    distance = h / (2 * Math.tan((camera.fov * Math.PI) / 360) * pxPerUnit);
+    scene.fog.density = 0.5 / distance;
+    camera.aspect = w / h;
+    const bandTop = topbar.offsetHeight;
+    const bandBottom = eyebrow.getBoundingClientRect().top + window.scrollY;
+    camera.setViewOffset(w, h, 0, h / 2 - (bandTop + bandBottom) / 2, w, h);
+    camera.position.set(0, distance * 0.13, distance);
+    renderer.setSize(w, h, false);
+  }
+  layout();
 
   scene.add(new THREE.AmbientLight(0x4a5570, 1.1));
   const key = new THREE.PointLight(0x5eead4, 40, 30);
@@ -143,6 +162,7 @@ function runScene(canvas) {
 
   function animate() {
     frame = requestAnimationFrame(animate);
+    if (window.scrollY > canvas.clientHeight) return; // scrolled past the scene
     const dt = Math.min(clock.getDelta(), 0.05);
     const elapsed = clock.getElapsedTime();
 
@@ -165,19 +185,14 @@ function runScene(canvas) {
     });
 
     nodeGroup.rotation.y = Math.sin(elapsed * 0.05) * 0.08;
-    camera.position.x = Math.sin(elapsed * 0.04) * 0.8;
+    camera.position.x = Math.sin(elapsed * 0.04) * 0.07 * distance;
     camera.lookAt(0, 0, 0);
 
     renderer.render(scene, camera);
   }
   animate();
 
-  function onResize() {
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-  }
-  window.addEventListener("resize", onResize);
+  window.addEventListener("resize", layout);
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
