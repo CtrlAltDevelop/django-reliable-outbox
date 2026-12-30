@@ -18,6 +18,7 @@ from .models import ClaimPause, InboxMessage, OutboxMessage, Status
 from .waiting import notify
 
 _OUTCOME_POLL = 0.1
+_STEP_ROWS = 1_000  # of cleanup_batch: small enough to fit between two claims
 
 
 def requeueable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
@@ -361,17 +362,39 @@ def cleanup(
     return deleted
 
 
+def cleanup_batch(*, older_than: timedelta, using: str | None = None) -> bool:
+    """Delete one small batch of old delivered rows. True if there may be more."""
+    alias = using or get_settings().DATABASE
+    sql, params = _delete_sql(
+        OutboxMessage._meta.db_table,
+        "status = 'delivered' AND completed_at < now() - %s",
+        [older_than],
+        _STEP_ROWS,
+    )
+    with connections[alias].cursor() as cursor:
+        cursor.execute(sql, params)
+        return bool(cursor.rowcount == _STEP_ROWS)
+
+
+def _delete_sql(
+    table: str, condition: str, params: list[Any], batch_size: int
+) -> tuple[str, list[Any]]:
+    # SKIP LOCKED, so two cleanups running at once share the work instead of
+    # waiting for each other's batches.
+    return (
+        f"DELETE FROM {table} WHERE id IN "
+        f"(SELECT id FROM {table} WHERE {condition} LIMIT %s FOR UPDATE SKIP LOCKED)",
+        [*params, batch_size],
+    )
+
+
 def _delete_in_batches(
     alias: str, table: str, condition: str, params: list[Any], batch_size: int
 ) -> int:
     deleted: int = 0
     with connections[alias].cursor() as cursor:
         while True:
-            cursor.execute(
-                f"DELETE FROM {table} WHERE id IN "
-                f"(SELECT id FROM {table} WHERE {condition} LIMIT %s)",
-                [*params, batch_size],
-            )
+            cursor.execute(*_delete_sql(table, condition, params, batch_size))
             batch = int(cursor.rowcount)
             deleted += batch
             if batch < batch_size:

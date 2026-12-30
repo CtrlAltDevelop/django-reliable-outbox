@@ -14,15 +14,17 @@ import traceback
 from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from django.db import Error, connections, transaction
 from django.utils import timezone
 
-from . import limits, queries, schedules
+from . import limits, operations, queries, schedules
 from .awaiting import resolve
 from .backoff import retry_delay
+from .breaker import get_breaker, open_destinations
 from .conf import get_settings
 from .destinations import get_destination
 from .envelope import Envelope, running
@@ -88,6 +90,8 @@ class Worker:
         names: Iterable[str] | None = None,
         destinations: Iterable[str] | None = None,
         exclude: Iterable[str] | None = None,
+        kind: str | None = None,
+        min_priority: int | None = None,
         max_messages: int | None = None,
         max_runtime: float | None = None,
         heartbeat_file: str | Path | None = None,
@@ -113,11 +117,20 @@ class Worker:
         self.heartbeat_file = None if heartbeat_file is None else Path(heartbeat_file)
         self._handled = 0
         self._stop_at: float | None = None
-        self.only = ClaimFilter(tuple(names or ()), tuple(destinations or ()), tuple(exclude or ()))
+        self.only = ClaimFilter(
+            tuple(names or ()),
+            tuple(destinations or ()),
+            tuple(exclude or ()),
+            kind=kind,
+            min_priority=min_priority,
+        )
         if unknown := sorted(set(self.only.destinations) - set(config.DESTINATIONS)):
             raise ValueError(f"Unknown outbox destination(s): {', '.join(unknown)}.")
         self.stop_event = stop_event or threading.Event()
         self._next_expiry_sweep = 0.0
+        self._cleanup_interval = config.CLEANUP_INTERVAL
+        self._retention = timedelta(hours=config.RETENTION_HOURS)
+        self._next_cleanup = 0.0
         self._turn = 0
         self._waiter = make_waiter(
             self.alias, self.stop_event, notify=config.NOTIFY if notify is None else notify
@@ -202,6 +215,7 @@ class Worker:
             lease_seconds=self.lease_seconds,
             block_on_dead=self._block_on_dead,
             only=self.only,
+            skip_destinations=open_destinations(),
         )
         room = limit - len(batch)
         queue = deque((claim, deadline) for claim in batch)
@@ -224,6 +238,10 @@ class Worker:
             if claim.expires_in is not None and claim.expires_in <= waited:
                 queries.release(self.alias, [claim], worker=self.name)
                 continue  # the next sweep cancels it
+            if claim.destination and claim.destination in open_destinations():
+                # It opened while this one waited its turn: keep the attempt.
+                queries.release(self.alias, [claim], worker=self.name)
+                continue
             started = time.monotonic()
             following = self.process(claim, follow=room > 0)
             self._handled += 1
@@ -242,6 +260,11 @@ class Worker:
         if count := queries.expire(self.alias):
             logger.info("Cancelled %d expired message(s)", count)
         schedules.run_due(self.alias)
+        if self._cleanup_interval is None or time.monotonic() < self._next_cleanup:
+            return
+        # One batch per sweep, so a large backlog never holds up the queue.
+        if not operations.cleanup_batch(older_than=self._retention, using=self.alias):
+            self._next_cleanup = time.monotonic() + self._cleanup_interval
 
     @contextmanager
     def _transaction(self, claim: Claim, committed: list[bool]) -> Iterator[bool]:
@@ -278,6 +301,7 @@ class Worker:
             block_on_dead=self._block_on_dead,
             only=self.only,
             skip=list(get_settings().LIMITS),  # those are claimed under their lock
+            skip_destinations=open_destinations(),
             head_of=claim.envelope.key,
         )
         return found[0] if found else None
@@ -350,6 +374,8 @@ class Worker:
         return following
 
     def _delivered(self, claim: Claim, started: float, queued_for: float) -> None:
+        if (breaker := get_breaker(claim.destination)) is not None:
+            breaker.succeeded()
         logger.debug("Delivered %s %s", claim.envelope.name, claim.envelope.message_id)
         message_delivered.send_robust(
             sender=type(self),
@@ -431,9 +457,13 @@ class Worker:
 
     def _handle_failure(self, claim: Claim, exc: BaseException) -> None:
         envelope = claim.envelope
+        permanent = self._is_permanent(claim, exc)
+        # A permanent failure is about the message; the destination did answer.
+        if not permanent and (breaker := get_breaker(claim.destination)) is not None:
+            breaker.failed()
         error = _describe(exc)
         trace = "".join(traceback.format_exception(exc))[-_TRACEBACK_LIMIT:]
-        if self._is_permanent(claim, exc) or claim.attempts >= envelope.max_attempts:
+        if permanent or claim.attempts >= envelope.max_attempts:
             recorded = self._bury(claim, error, trace)
             outcome = "dead-lettered"
             retry_in = None

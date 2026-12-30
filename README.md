@@ -436,6 +436,24 @@ back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
 sure `MAX_ATTEMPTS` and the backoff cap together outlast the outages you
 expect, or the oldest messages will be dead-lettered and need a requeue.
 
+**Circuit breaker.** Give a destination
+`"BREAKER": {"failures": 5, "reset": 60}` and, after five failed deliveries in a
+row, a worker process stops claiming its events for 60 seconds, so waiting
+messages keep their attempts. The first failure after the pause starts another
+one. Each worker process counts for itself.
+
+**Fallback.** `reliable_outbox.destinations.fallback.FallbackDestination` with
+`"OPTIONS": {"destinations": ["kafka", "stream"]}` tries each named destination in
+turn within one attempt. One that failed late may still have taken the event, so
+consumers can see it on both.
+
+**Standard formats.** `"signature": "standard"` in a webhook's `OPTIONS` signs as
+[Standard Webhooks](https://www.standardwebhooks.com) specifies (the secret is
+then base64, `whsec_...`), and receivers can use that project's libraries or
+`destinations.standard_webhooks.verify_standard`. `"cloudevents_source": "/shop"`
+makes the webhook or Kafka destination send [CloudEvents](https://cloudevents.io)
+1.0; message headers travel only if their names are lower-case letters and digits.
+
 To rotate a webhook secret, set `"secret": [new, old]`: requests carry one
 signature per secret. Move receivers to the new secret, then drop the old one.
 `verify_signature` accepts a list too; keep the old secret last, since 0.3
@@ -458,6 +476,20 @@ with transaction.atomic():
     if inbox.claim(message_id, consumer="loyalty-points"):
         award_points_for(order_id)
 ```
+
+For webhooks sent by this library, a ready-made view checks the signature,
+skips duplicates and runs your function in one transaction with the inbox record:
+
+```python
+from reliable_outbox.receivers import webhook_receiver
+
+@webhook_receiver(settings.PARTNER_HOOK_SECRET, consumer="loyalty-points")
+def order_events(envelope): ...          # urlpatterns = [path("hooks/orders", order_events)]
+```
+
+It answers 204, or 401 (signature), 400 (not a message) and 422
+(`PermanentError`), which the sender does not retry. Any other exception is a
+500, which it does. Pass `signature="standard"` for Standard Webhooks signatures.
 
 `inbox.claim` refuses to run outside a transaction, where the record would
 commit before the work it guards.
@@ -536,6 +568,8 @@ Dedicated workers take a slice of the queue (each option is repeatable):
 python manage.py outbox_worker --name "reports.*"      # event types or job names; * and ?
 python manage.py outbox_worker --exclude "reports.*"   # everything else
 python manage.py outbox_worker --destination partner   # events only; jobs have no destination
+python manage.py outbox_worker --kind job              # or event
+python manage.py outbox_worker --min-priority 10       # kept free for urgent messages
 ```
 
 Make sure every message is accepted by some worker: one that none takes waits
@@ -606,7 +640,8 @@ python manage.py outbox_replay --name order.created --since 2026-01-01T00:00+00:
 
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be
 inspected; run `outbox_cleanup` from cron. Deletes are batched to keep locks
-and WAL bursts short. At very high volume, partition the table by
+and WAL bursts short. Or set `CLEANUP_INTERVAL` (seconds) and the workers delete
+old delivered rows themselves, a thousand at a time between batches. At very high volume, partition the table by
 `created_at` and drop old partitions instead.
 
 For metrics, install a ready-made exporter or connect to the signals yourself.
@@ -630,6 +665,22 @@ and `outbox_queued_seconds` histograms, and queue gauges `outbox_queue_ready`,
 fill in the process that runs the worker, so expose them there (for Prometheus,
 `prometheus_client.start_http_server`); the gauges are read from the database
 at scrape time, so any process serving a scrape can export them.
+
+`outbox_worker --metrics-port 9100` installs the Prometheus exporter and serves
+it from the worker, on 127.0.0.1 unless `--metrics-address` says otherwise. For
+StatsD over UDP, call `reliable_outbox.metrics.statsd.install(host, port)`, with
+`tags=True` for DogStatsD-style tags; it sends the counters and timers, not the
+queue gauges.
+
+For an HTTP health check, 200 or 503:
+
+```python
+from reliable_outbox.views import HealthView
+
+path("health/outbox", HealthView.as_view(max_lag=60, max_dead=0))
+```
+
+It says only whether the queue is healthy, unless you pass `show_details=True`.
 
 To roll your own, connect to `reliable_outbox.signals.message_delivered`
 (`envelope`, `duration`, `queued_for`), `message_failed` (`envelope`, `error`,
@@ -658,7 +709,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `BACKOFF_BASE_SECONDS` | `1.0` | Base of the retry delay. |
 | `BACKOFF_MAX_SECONDS` | `3600.0` | Cap on the retry delay. |
 | `BLOCK_KEY_ON_DEAD_LETTER` | `True` | Whether a dead message holds back later messages of its key. |
-| `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
+| `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}, "BREAKER": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
 | `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
 | `SCHEDULES` | `{}` | Recurring jobs and events; see [Schedules](#schedules). |
@@ -667,6 +718,7 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `CORRELATION` | `False` | Add `correlation_id` and `causation_id` headers. |
 | `DEAD_LETTER_EVENT` | `None` | Event type to publish when a message is dead-lettered. |
 | `MIDDLEWARE` | `()` | Dotted paths of factories wrapped around every run, outermost first. |
+| `CLEANUP_INTERVAL` | `None` | Seconds between clean-ups done by the workers; `None` leaves it to `outbox_cleanup`. |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 

@@ -14,8 +14,9 @@ from typing import Any
 from django.db import connections
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from .conf import check_priority
 from .envelope import Envelope
-from .models import ClaimPause, OutboxMessage
+from .models import ClaimPause, Kind, OutboxMessage
 
 TABLE = OutboxMessage._meta.db_table
 PAUSES = ClaimPause._meta.db_table
@@ -107,8 +108,14 @@ class ClaimFilter:
     names: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
+    kind: str | None = None
+    min_priority: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind is not None and self.kind not in Kind.values:
+            raise ValueError(f"kind must be one of {Kind.values}, got {self.kind!r}.")
+        if self.min_priority is not None:
+            check_priority(self.min_priority)
         for pattern in (*self.names, *self.exclude):
             if not pattern or "[" in pattern:
                 raise ValueError(
@@ -136,6 +143,12 @@ class ClaimFilter:
         if self.exclude:
             conditions.append("NOT (m.name LIKE ANY(%(exclude)s))")
             params["exclude"] = [_like(n) for n in self.exclude]
+        if self.kind is not None:
+            conditions.append("m.kind = %(kind)s")
+            params["kind"] = self.kind
+        if self.min_priority is not None:
+            conditions.append("m.priority >= %(min_priority)s")
+            params["min_priority"] = self.min_priority
         return "".join(f"\n      AND {c}" for c in conditions), params
 
 
@@ -157,6 +170,7 @@ def claim(
     only: ClaimFilter = NO_FILTER,
     name: str | None = None,
     skip: list[str] | None = None,
+    skip_destinations: list[str] | None = None,
     head_of: str | None = None,
 ) -> list[Claim]:
     """Lease up to ``limit`` due messages to ``worker``: highest priority, then oldest.
@@ -176,6 +190,9 @@ def claim(
     if skip:
         filters += "\n      AND m.name <> ALL(%(skip)s)"
         params["skip"] = skip
+    if skip_destinations:
+        filters += "\n      AND m.destination <> ALL(%(skip_destinations)s)"
+        params["skip_destinations"] = skip_destinations
     blocking = _BLOCK_ON_DEAD if block_on_dead else _SKIP_DEAD
     if head_of is not None:
         filters += _HEAD_OF.format(table=TABLE, blocking=blocking)

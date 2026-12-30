@@ -52,11 +52,21 @@ LOCAL_DESTINATION = "reliable_outbox.destinations.local.LocalHandlers"
 
 
 @dataclass(frozen=True, slots=True)
+class BreakerConfig:
+    """``BREAKER`` of a destination: pause it for ``reset`` seconds after
+    ``failures`` failed deliveries in a row."""
+
+    failures: int
+    reset: float
+
+
+@dataclass(frozen=True, slots=True)
 class DestinationConfig:
     """One entry of ``DESTINATIONS``: a dotted class path and its keyword options."""
 
     backend: str
     options: Mapping[str, Any] = field(default_factory=dict)
+    breaker: BreakerConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +153,10 @@ class OutboxSettings:
     MIDDLEWARE: tuple[str, ...] = ()
     """Dotted paths of factories wrapped around every run, outermost first."""
 
+    CLEANUP_INTERVAL: float | None = None
+    """Let workers delete delivered rows past ``RETENTION_HOURS`` this often, in
+    seconds. None leaves it to ``outbox_cleanup``."""
+
     RETENTION_HOURS: float = 24.0 * 7
     AUTODISCOVER: tuple[str, ...] = ("jobs", "outbox_handlers")
 
@@ -178,10 +192,25 @@ def _destinations(raw: object) -> Mapping[str, DestinationConfig]:
             raise ImproperlyConfigured(
                 f"{SETTING_NAME}['DESTINATIONS'][{name!r}]['OPTIONS'] must be a mapping."
             )
-        parsed[str(name)] = DestinationConfig(entry["BACKEND"], MappingProxyType(dict(options)))
+        parsed[str(name)] = DestinationConfig(
+            entry["BACKEND"],
+            MappingProxyType(dict(options)),
+            _breaker(str(name), entry.get("BREAKER")),
+        )
     if "default" not in parsed:
         raise ImproperlyConfigured(f"{SETTING_NAME}['DESTINATIONS'] must define 'default'.")
     return MappingProxyType(parsed)
+
+
+def _breaker(name: str, raw: object) -> BreakerConfig | None:
+    if raw is None:
+        return None
+    where = f"DESTINATIONS'][{name!r}]['BREAKER"
+    if not isinstance(raw, Mapping) or set(raw) != {"failures", "reset"}:
+        raise ImproperlyConfigured(f"{SETTING_NAME}['{where}'] needs 'failures' and 'reset'.")
+    _positive(where, raw["failures"], integer=True)
+    _positive(where, raw["reset"])
+    return BreakerConfig(raw["failures"], float(raw["reset"]))
 
 
 def _routes(
@@ -297,8 +326,9 @@ def _validate_scalars(values: dict[str, Any]) -> None:
         "BACKOFF_BASE_SECONDS",
         "BACKOFF_MAX_SECONDS",
         "RETENTION_HOURS",
+        "CLEANUP_INTERVAL",
     ):
-        if name in values:
+        if name in values and (name != "CLEANUP_INTERVAL" or values[name] is not None):
             _positive(name, values[name])
             values[name] = float(values[name])
     for name in (

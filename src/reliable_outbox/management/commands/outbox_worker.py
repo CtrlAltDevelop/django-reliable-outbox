@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from django.core.management.base import BaseCommand, CommandError, CommandParser
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 # Joining with a timeout keeps the main thread responsive to signals: on
 # Windows a bare join() blocks Ctrl+C until the thread exits.
 _JOIN_SLICE = 0.5
+_MAX_PORT = 65535
 
 
 class Command(BaseCommand):
@@ -47,6 +49,24 @@ class Command(BaseCommand):
             action="append",
             metavar="PATTERN",
             help="Skip event types or job names matching this. Repeatable.",
+        )
+        parser.add_argument("--kind", help="Only 'event' or 'job' messages.")
+        parser.add_argument(
+            "--min-priority",
+            type=int,
+            metavar="N",
+            help="Only messages of this priority or higher.",
+        )
+        parser.add_argument(
+            "--metrics-port",
+            type=int,
+            metavar="PORT",
+            help="Serve Prometheus metrics here (needs the prometheus extra).",
+        )
+        parser.add_argument(
+            "--metrics-address",
+            default="127.0.0.1",
+            help="Interface for --metrics-port; 0.0.0.0 for all. Default: %(default)s.",
         )
         parser.add_argument("--database", help="Database alias holding the outbox table.")
         parser.add_argument(
@@ -92,6 +112,8 @@ class Command(BaseCommand):
                     names=options["names"],
                     destinations=options["destinations"],
                     exclude=options["exclude"],
+                    kind=options["kind"],
+                    min_priority=options["min_priority"],
                     max_messages=options["max_messages"],
                     max_runtime=options["max_runtime"],
                     heartbeat_file=beat if not beat or concurrency == 1 else f"{beat}.{index}",
@@ -100,6 +122,7 @@ class Command(BaseCommand):
             ]
         except ValueError as exc:
             raise CommandError(str(exc)) from exc
+        stop_metrics = self._serve_metrics(**options)
         crashed: list[BaseException] = []
 
         def run(worker: Worker) -> None:
@@ -133,3 +156,28 @@ class Command(BaseCommand):
         finally:
             stop.set()
             restore()
+            stop_metrics()
+
+    def _serve_metrics(self, **options: Any) -> Callable[[], None]:
+        port: int | None = options["metrics_port"]
+        if port is None:
+            return lambda: None
+        if not 1 <= port <= _MAX_PORT:
+            raise CommandError(f"--metrics-port must be between 1 and {_MAX_PORT}.")
+        try:
+            import prometheus_client  # noqa: PLC0415 - optional dependency
+
+            from reliable_outbox.metrics import prometheus  # noqa: PLC0415
+        except ImportError as exc:
+            raise CommandError("--metrics-port needs django-reliable-outbox[prometheus].") from exc
+        prometheus.install(using=options["database"])
+        try:
+            server, _ = prometheus_client.start_http_server(port, options["metrics_address"])
+        except OSError as exc:
+            raise CommandError(f"Cannot serve metrics on port {port}: {exc}") from exc
+
+        def close() -> None:
+            server.shutdown()
+            server.server_close()
+
+        return close

@@ -28,6 +28,17 @@ a 0.4 worker runs the first job and drops the rest.
 - `DEAD_LETTER_EVENT`: publish an event when a message is dead-lettered.
 - `MIDDLEWARE`: code wrapped around every run.
 - `logs.MessageContextFilter` puts the running message on every log record.
+- `BREAKER` on a destination: stop claiming its events for a while after
+  repeated failures.
+- `FallbackDestination`: try several destinations in turn.
+- Webhooks: `signature="standard"` signs as Standard Webhooks specifies.
+- Webhooks and Kafka: `cloudevents_source` sends CloudEvents 1.0.
+- `receivers.webhook_receiver`: a view that verifies, deduplicates and answers.
+- `outbox_worker --kind` and `--min-priority`.
+- `outbox_worker --metrics-port` serves Prometheus metrics from the worker.
+- `metrics.statsd`: a StatsD exporter.
+- `views.HealthView`: an HTTP health check.
+- `CLEANUP_INTERVAL`: workers delete old delivered rows themselves.
 
 ### Changed
 

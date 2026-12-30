@@ -27,6 +27,33 @@ class Envelope:
     max_attempts: int
     created_at: datetime
 
+    @classmethod
+    def from_dict(cls, data: Any) -> Envelope:
+        """The inverse of ``to_dict``, for consumers. ``ValueError`` if ``data`` is not one."""
+        try:
+            headers, key, name = data["headers"], data["key"], data["name"]
+            attempt = int(data["attempt"])
+            envelope = cls(
+                message_id=UUID(data["message_id"]),
+                kind=str(data["kind"]),
+                name=name,
+                payload=data["payload"],
+                key=key,
+                headers=headers,
+                attempt=attempt,
+                max_attempts=int(data.get("max_attempts", attempt)),
+                created_at=datetime.fromisoformat(data["created_at"]),
+            )
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Not an outbox message: {exc!r}") from exc
+        if (
+            not isinstance(name, str)
+            or not isinstance(key, str | None)
+            or not isinstance(headers, dict)
+        ):
+            raise ValueError("Not an outbox message: name, key or headers has the wrong type.")
+        return envelope
+
     def to_dict(self) -> dict[str, Any]:
         """A JSON-ready form for destinations that ship the message elsewhere."""
         return {
