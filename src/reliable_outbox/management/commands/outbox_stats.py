@@ -6,7 +6,7 @@ from typing import Any
 
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
-from reliable_outbox.operations import stats
+from reliable_outbox.operations import NameStats, stats, stats_by_name
 
 # Distinct from 1, so a monitor can tell "unhealthy" from "the check failed".
 _BREACHED = 2
@@ -26,6 +26,9 @@ class Command(BaseCommand):
         parser.add_argument(
             "--max-dead", type=int, metavar="N", help="Exit 2 if more messages are dead."
         )
+        parser.add_argument(
+            "--by-name", action="store_true", help="Break the unfinished messages down by name."
+        )
         parser.add_argument("--database", help="Database alias holding the outbox table.")
 
     def handle(self, *args: Any, **options: Any) -> None:
@@ -33,7 +36,13 @@ class Command(BaseCommand):
         if (max_lag is not None and max_lag < 0) or (max_dead is not None and max_dead < 0):
             raise CommandError("--max-lag and --max-dead must not be negative.")
         current = stats(using=options["database"])
-        self._print(dataclasses.asdict(current), as_json=options["json"])
+        snapshot = dataclasses.asdict(current)
+        names = stats_by_name(using=options["database"]) if options["by_name"] else []
+        if options["by_name"] and options["json"]:
+            snapshot["by_name"] = [dataclasses.asdict(entry) for entry in names]
+        self._print(snapshot, as_json=options["json"])
+        if names and not options["json"]:
+            self._print_names(names)
 
         breaches = []
         lag = current.oldest_ready_seconds
@@ -43,6 +52,15 @@ class Command(BaseCommand):
             breaches.append(f"{current.dead} dead messages exceed {max_dead}")
         if breaches:
             raise CommandError("; ".join(breaches), returncode=_BREACHED)
+
+    def _print_names(self, names: list[NameStats]) -> None:
+        columns = "{:>8}  {:>9}  {:>9}  {:>8}  {:>6}  {:>9}  {}"
+        head = ("READY", "IN FLIGHT", "SCHEDULED", "RETRYING", "DEAD", "LAG", "NAME")
+        self.stdout.write("\n" + columns.format(*head))
+        for n in names:
+            lag = "-" if n.oldest_ready_seconds is None else f"{n.oldest_ready_seconds:.1f}s"
+            row = (n.ready, n.in_flight, n.scheduled, n.retrying, n.dead, lag, n.name)
+            self.stdout.write(columns.format(*row))
 
     def _print(self, snapshot: dict[str, Any], *, as_json: bool) -> None:
         if as_json:

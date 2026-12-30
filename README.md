@@ -506,9 +506,19 @@ RELIABLE_OUTBOX = {
 ```
 
 Workers enqueue each due entry once, however many run. An entry takes `job`
-with optional `args`/`kwargs`, or `event` with optional `payload`. Runs missed
+with optional `args`/`kwargs`, or `event` with optional `payload`. `cron` also
+takes names (`mon-fri`, `jan`) and `@hourly`, `@daily`, `@weekly`, `@monthly`,
+`@yearly`. `"timezone": "Europe/Berlin"` reads it in local time: a time skipped
+by the clocks runs an hour later, a repeated one runs once. `"overlap": False`
+skips a run while the previous one is still waiting, running or being retried.
+Runs missed
 while every worker was down collapse into one, and timing is only as fine as
 `POLL_INTERVAL` and the length of a batch.
+
+```bash
+python manage.py outbox_schedules                      # what is configured, last and next run
+python manage.py outbox_schedules --run nightly-report # enqueue one now as well
+```
 
 ### Pausing and limits
 
@@ -520,7 +530,8 @@ python manage.py outbox_resume --name billing.charge
 ```
 
 A paused message waits, still holding its `key` and counted as ready by
-`outbox_stats`. A batch already claimed finishes.
+`outbox_stats`. A batch already claimed finishes. In the admin, adding a *claim
+pause* pauses and deleting it resumes, each with its own permission.
 
 ```python
 RELIABLE_OUTBOX = {"LIMITS": {"billing.charge": {"rate": "100/m", "concurrency": 2}}}
@@ -633,10 +644,27 @@ It does not exercise retries or leases.
 ```bash
 python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retrying, dead, lag
 python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
+python manage.py outbox_stats --by-name     # the same per event type and job
+python manage.py outbox_list --status dead --name billing.charge
+python manage.py outbox_show 1234           # everything about one, as JSON (or by message_id)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
 python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
+python manage.py outbox_cleanup --archive outbox.jsonl    # append the rows to a file first
 python manage.py outbox_replay --name order.created --since 2026-01-01T00:00+00:00 [--dry-run]
 ```
+
+To change what is waiting (running messages are left alone):
+
+```bash
+python manage.py outbox_reschedule --name billing.charge              # now; or --delay 600, --at ...
+python manage.py outbox_prioritize --key customer-3 --priority 10
+python manage.py outbox_redirect --from partner --to partner-v2       # dead events too
+python manage.py outbox_send order.created '{"id": 42}' --key order-42
+python manage.py outbox_send billing.charge '[7]' --job
+```
+
+The same is in `reliable_outbox.operations`: `reschedule()`, `set_priority()`,
+`redirect()`, `stats_by_name()`, `trigger_schedule()`.
 
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be
 inspected; run `outbox_cleanup` from cron. Deletes are batched to keep locks
@@ -771,14 +799,13 @@ better out of the box. It still needs a broker and still has the gap between
 your transaction and the enqueue.
 
 **django-q2** can use the Django ORM as its broker, which makes enqueueing
-transactional when configured that way. It is a general task queue with
-scheduling, a cluster monitor and result storage, none of which this library
-has. As far as I can tell it doesn't offer per-key ordering, fenced leases
+transactional when configured that way. It is a general task queue with a
+cluster monitor, which this library doesn't have. As far as I can tell it doesn't offer per-key ordering, fenced leases
 that roll back a superseded run, event destinations, or an inbox.
 
 **This library** is narrower on purpose: it makes "this happened, so that must
-happen" reliable, with the guarantees above. It doesn't do result backends,
-task chaining, rate limiting, cron schedules or named queues. Its
+happen" reliable, with the guarantees above. It has simple results, linear
+chains, rate limits and cron schedules, but no groups, chords or named queues. Its
 throughput is bounded by PostgreSQL commits: plenty for domain events and
 follow-up jobs, too little for a firehose. The closest relative is
 [procrastinate](https://github.com/procrastinate-org/procrastinate), a

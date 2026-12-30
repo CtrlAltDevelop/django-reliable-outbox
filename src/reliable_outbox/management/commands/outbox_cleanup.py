@@ -26,6 +26,11 @@ class Command(BaseCommand):
         parser.add_argument(
             "--inbox", action="store_true", help="Delete inbox records past the same age."
         )
+        parser.add_argument(
+            "--archive",
+            metavar="FILE",
+            help="First append each outbox row to this file, one JSON object per line.",
+        )
         parser.add_argument("--batch-size", type=int, default=5_000)
         parser.add_argument("--database", help="Database alias holding the outbox table.")
 
@@ -35,12 +40,19 @@ class Command(BaseCommand):
             hours = get_settings().RETENTION_HOURS
         if hours < 0 or options["batch_size"] < 1:
             raise CommandError("--older-than must be >= 0 and --batch-size >= 1.")
-        deleted = cleanup(
+        try:
+            deleted = self._cleanup(hours, options)
+        except OSError as exc:
+            raise CommandError(f"Cannot write the archive, stopped: {exc}") from exc
+        self.stdout.write(self.style.SUCCESS(f"Deleted {deleted} row(s) older than {hours:g}h."))
+
+    def _cleanup(self, hours: float, options: dict[str, Any]) -> int:
+        return cleanup(
             older_than=timedelta(hours=hours),
             include_dead=options["dead"],
             inbox=options["inbox"],
             include_cancelled=options["cancelled"],
             batch_size=options["batch_size"],
+            archive=options["archive"],
             using=options["database"],
         )
-        self.stdout.write(self.style.SUCCESS(f"Deleted {deleted} row(s) older than {hours:g}h."))

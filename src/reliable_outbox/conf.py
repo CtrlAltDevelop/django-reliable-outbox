@@ -12,9 +12,11 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Literal, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings as django_settings
 from django.core.exceptions import ImproperlyConfigured
@@ -81,6 +83,7 @@ class ScheduleConfig:
     args: tuple[Any, ...] = ()
     kwargs: Mapping[str, Any] = field(default_factory=dict)
     payload: Any = None
+    overlap: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,8 +276,14 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
     args, kwargs = entry.get("args", ()), entry.get("kwargs", {})
     if not isinstance(args, list | tuple) or not isinstance(kwargs, Mapping):
         raise ImproperlyConfigured(f"{where}: 'args' is a list and 'kwargs' a mapping.")
+    overlap = entry.get("overlap", True)
+    if not isinstance(overlap, bool):
+        raise ImproperlyConfigured(f"{where}['overlap'] must be a bool, got {overlap!r}.")
+    zone = _timezone(where, entry.get("timezone"))
     parsed = None
     if cron is None:
+        if zone is not None:
+            raise ImproperlyConfigured(f"{where}['timezone'] only goes with 'cron'.")
         if (
             isinstance(every, bool)
             or not isinstance(every, int | float)
@@ -284,10 +293,12 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
             raise ImproperlyConfigured(f"{where}['every'] must be at least 1 (seconds).")
     else:
         try:
-            parsed = Cron.parse(str(cron))
+            parsed = Cron.parse(str(cron), tz=zone or UTC)
         except ValueError as exc:
             raise ImproperlyConfigured(f"{where}['cron']: {exc}") from exc
     spec = f"every={float(every)}" if every is not None else f"cron={cron}"
+    if zone is not None:  # only then, or every existing schedule would look changed
+        spec += f" tz={zone.key}"
     return ScheduleConfig(
         spec=spec[:200],
         every=None if every is None else float(every),
@@ -297,7 +308,17 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
         args=tuple(args),
         kwargs=dict(kwargs),
         payload=entry.get("payload", {}),
+        overlap=overlap,
     )
+
+
+def _timezone(where: str, name: object) -> ZoneInfo | None:
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(str(name))
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ImproperlyConfigured(f"{where}['timezone'] {name!r} is not a time zone.") from exc
 
 
 def _limit(name: str, entry: Mapping[str, Any]) -> LimitConfig:
@@ -391,6 +412,7 @@ def load(raw: Mapping[str, Any] | None) -> OutboxSettings:
 
     if "SCHEDULES" in values:
         keys = {"job", "event", "every", "cron", "args", "kwargs", "payload"}
+        keys |= {"timezone", "overlap"}
         values["SCHEDULES"] = MappingProxyType(
             {n: _schedule(n, e) for n, e in _entries("SCHEDULES", values["SCHEDULES"], keys)}
         )

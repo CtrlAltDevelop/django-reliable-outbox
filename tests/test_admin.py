@@ -1,12 +1,12 @@
 from datetime import timedelta
 
 import pytest
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Permission, User
 from django.test import Client
 from django.urls import reverse
 
 from reliable_outbox import publish, queries
-from reliable_outbox.models import OutboxMessage, Status
+from reliable_outbox.models import ClaimPause, OutboxMessage, Status
 from tests.helpers import drain
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -108,3 +108,45 @@ def test_action_counts_under_a_status_filter(
     )
     assert text in response.content
     assert b"Skipped" not in response.content
+
+
+def staff(*permissions: str) -> Client:
+    user = User.objects.create_user("staff", is_staff=True)
+    user.user_permissions.set(Permission.objects.filter(codename__in=permissions))
+    client = Client()
+    client.force_login(user)
+    return client
+
+
+PAUSE_ADD = "admin:reliable_outbox_claimpause_add"
+PAUSE_LIST = "admin:reliable_outbox_claimpause_changelist"
+
+
+def test_pausing_and_resuming_in_the_admin() -> None:
+    client = staff("add_claimpause", "view_claimpause", "delete_claimpause")
+    data = {"scope": "name", "value": "test.record", "reason": "provider down"}
+    assert client.post(reverse(PAUSE_ADD), data).status_code == 302
+    pause = ClaimPause.objects.get()
+    assert (pause.value, pause.paused_by) == ("test.record", "staff")
+    assert b"provider down" in client.get(reverse(PAUSE_LIST)).content
+
+    again = client.post(reverse(PAUSE_ADD), data)
+    assert b"already exists" in again.content
+    unknown = client.post(reverse(PAUSE_ADD), {"scope": "destination", "value": "nope"})
+    assert b"Not a destination" in unknown.content
+    assert ClaimPause.objects.count() == 1
+
+    url = reverse("admin:reliable_outbox_claimpause_delete", args=[pause.pk])
+    assert client.post(url, {"post": "yes"}).status_code == 302
+    client.post(reverse(PAUSE_ADD), data)
+    action = {"action": "delete_selected", "_selected_action": [ClaimPause.objects.get().pk]}
+    client.post(reverse(PAUSE_LIST), {**action, "post": "yes"})
+    assert not ClaimPause.objects.exists()
+
+
+def test_pausing_in_the_admin_needs_the_permission() -> None:
+    client = staff("view_claimpause", "change_outboxmessage")
+    data = {"scope": "name", "value": "test.record", "reason": ""}
+    assert client.post(reverse(PAUSE_ADD), data).status_code == 403
+    assert client.get(reverse(PAUSE_LIST)).status_code == 200
+    assert not ClaimPause.objects.exists()

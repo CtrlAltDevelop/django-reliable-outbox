@@ -1,21 +1,27 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from django import forms
 from django.contrib import admin, messages
 from django.db.models import Q, QuerySet
 from django.db.models.functions import Now
 from django.http import HttpRequest
 
-from .models import InboxMessage, OutboxMessage, Status
+from .conf import get_settings
+from .models import ClaimPause, InboxMessage, OutboxMessage, Status
 from .operations import cancel, requeue
+from .waiting import notify
 
 # ModelAdmin is generic only in django-stubs; at runtime it can't be subscripted.
 if TYPE_CHECKING:
     OutboxAdminBase = admin.ModelAdmin[OutboxMessage]
     InboxAdminBase = admin.ModelAdmin[InboxMessage]
+    PauseAdminBase = admin.ModelAdmin[ClaimPause]
+    PauseFormBase = forms.ModelForm[ClaimPause]
 else:
-    OutboxAdminBase = InboxAdminBase = admin.ModelAdmin
+    OutboxAdminBase = InboxAdminBase = PauseAdminBase = admin.ModelAdmin
+    PauseFormBase = forms.ModelForm
 
 
 class StateFilter(admin.SimpleListFilter):
@@ -129,3 +135,44 @@ class InboxMessageAdmin(InboxAdminBase):
 
     def has_change_permission(self, request: HttpRequest, obj: InboxMessage | None = None) -> bool:
         return False
+
+
+class ClaimPauseForm(PauseFormBase):
+    class Meta:
+        model = ClaimPause
+        fields = ("scope", "value", "reason")
+
+    def clean(self) -> dict[str, Any]:
+        data = super().clean() or {}
+        if data.get("scope") == ClaimPause.Scope.DESTINATION:
+            known = get_settings().DESTINATIONS
+            if "value" in data and data["value"] not in known:
+                self.add_error("value", f"Not a destination. Choose from: {', '.join(known)}.")
+        return data
+
+
+@admin.register(ClaimPause)
+class ClaimPauseAdmin(PauseAdminBase):
+    """Adding a row pauses, deleting it resumes: Django's own permissions decide who may."""
+
+    form = ClaimPauseForm
+    list_display = ("value", "scope", "paused_by", "paused_at", "reason")
+    list_filter = ("scope",)
+    search_fields = ("value", "reason")
+    ordering = ("scope", "value")
+
+    def has_change_permission(self, request: HttpRequest, obj: ClaimPause | None = None) -> bool:
+        return False
+
+    def save_model(self, request: HttpRequest, obj: ClaimPause, form: Any, change: bool) -> None:
+        obj.paused_by = request.user.get_username()[:150]
+        super().save_model(request, obj, form, change)
+
+    def delete_model(self, request: HttpRequest, obj: ClaimPause) -> None:
+        alias = obj._state.db or get_settings().DATABASE
+        super().delete_model(request, obj)
+        notify(alias)
+
+    def delete_queryset(self, request: HttpRequest, queryset: QuerySet[ClaimPause]) -> None:
+        super().delete_queryset(request, queryset)
+        notify(queryset.db)

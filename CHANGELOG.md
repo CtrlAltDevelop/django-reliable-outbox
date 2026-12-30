@@ -39,6 +39,16 @@ a 0.4 worker runs the first job and drops the rest.
 - `metrics.statsd`: a StatsD exporter.
 - `views.HealthView`: an HTTP health check.
 - `CLEANUP_INTERVAL`: workers delete old delivered rows themselves.
+- `outbox_cleanup --archive FILE` appends rows to a JSON Lines file first.
+- `outbox_reschedule`, `outbox_prioritize` and `outbox_redirect` change waiting
+  messages, as do `operations.reschedule()`, `set_priority()` and `redirect()`.
+- `outbox_list` and `outbox_show` to look at messages from the shell.
+- `outbox_send` publishes an event or enqueues a job from the shell.
+- `outbox_stats --by-name` and `operations.stats_by_name()`.
+- The admin can pause and resume names and destinations.
+- `SCHEDULES`: `"timezone"` for cron entries, and `"overlap": False`.
+- Cron names (`mon-fri`, `jan`) and macros (`@daily`).
+- `outbox_schedules` lists schedules and runs one now with `--run`.
 
 ### Changed
 

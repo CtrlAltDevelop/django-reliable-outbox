@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from uuid import UUID
 
 from django.db import connections, transaction
 
@@ -81,7 +82,7 @@ def _fire(alias: str, name: str, config: ScheduleConfig) -> bool:
         if (row := cursor.fetchone()) is None:
             return False  # another worker has it, or already did it
         previous, now = row
-        _enqueue(alias, config)
+        enqueue(alias, name, config)
         cursor.execute(
             f"UPDATE {_TABLE} SET next_run_at = %s, last_run_at = %s WHERE name = %s",
             [_next(config, now, previous), now, name],
@@ -89,9 +90,13 @@ def _fire(alias: str, name: str, config: ScheduleConfig) -> bool:
     return True
 
 
-def _enqueue(alias: str, config: ScheduleConfig) -> None:
+def enqueue(alias: str, name: str, config: ScheduleConfig) -> UUID:
+    """Write one run of a schedule. Without ``overlap``, only if none is unfinished."""
+    unique = None if config.overlap else f"schedule:{name}"
     if config.job is not None:
-        message = get_job(config.job)._message(args=config.args, kwargs=config.kwargs)
+        message = get_job(config.job)._message(
+            args=config.args, kwargs=config.kwargs, unique_key=unique
+        )
     else:
-        message = _event(config.event or "", config.payload)
-    write_message(**message, using=alias)
+        message = _event(config.event or "", config.payload, unique_key=unique)
+    return write_message(**message, using=alias)
