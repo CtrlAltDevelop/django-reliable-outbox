@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 Run `migrate` (0012, a nullable column, no table rewrite) before upgrading web
 and worker processes. Upgrade every worker before you use the new job chains:
 a 0.4 worker runs the first job and drops the rest. To go back to 0.4, let
@@ -59,7 +61,7 @@ machine.
 
 - A backlog on one `key` drains about 3 times faster: an acknowledgement also
   claims the next message of its key when the batch has room (ADR 0011).
-- Webhook, Kafka and Redis deliveries take about a third less time in the worker:
+- Webhook, Kafka and Redis deliveries take about a quarter less time in the worker:
   they are acknowledged in one statement instead of a transaction. A custom
   destination that writes nothing to the database can opt in with
   `transactional = False`.
@@ -275,7 +277,10 @@ Run `migrate` (0010 and 0011) before upgrading workers.
   `message_dead_lettered` signals for metrics.
 - Typed, validated settings under `RELIABLE_OUTBOX`; `py.typed`.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...v0.2.2
