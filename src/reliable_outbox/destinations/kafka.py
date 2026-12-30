@@ -29,6 +29,8 @@ class KafkaDestination:
     duplicating records within a session.
     """
 
+    transactional = False
+
     def __init__(
         self,
         *,

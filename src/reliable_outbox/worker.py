@@ -11,7 +11,9 @@ import socket
 import threading
 import time
 import traceback
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.db import Error, connections, transaction
@@ -181,18 +183,23 @@ class Worker:
         # later than the database's.
         deadline = time.monotonic() + self.lease_seconds
         self._turn += 1
+        limit = self.batch_size
+        if self.max_messages is not None:
+            limit = max(min(limit, self.max_messages - self._handled), 0)
         batch = limits.claim_batch(
             self.alias,
             turn=self._turn,
             worker=self.name,
-            limit=self.batch_size
-            if self.max_messages is None
-            else max(min(self.batch_size, self.max_messages - self._handled), 0),
+            limit=limit,
             lease_seconds=self.lease_seconds,
             block_on_dead=self._block_on_dead,
             only=self.only,
         )
-        for index, claim in enumerate(batch):
+        room = limit - len(batch)
+        queue = deque((claim, deadline) for claim in batch)
+        done = 0
+        while queue:
+            claim, deadline = queue[0]
             # Don't start a message on a lease that is about to lapse: another
             # worker could claim it mid-run. Give the rest back instead.
             if (
@@ -200,17 +207,23 @@ class Worker:
                 or deadline - time.monotonic() < self.lease_seconds / 2
                 or self._spent()
             ):
-                queries.release(self.alias, batch[index:], worker=self.name)
-                return index
+                queries.release(self.alias, [c for c, _ in queue], worker=self.name)
+                return done
+            queue.popleft()
+            done += 1
             # The deadline less a whole lease is when the batch was claimed.
             waited = time.monotonic() - (deadline - self.lease_seconds)
             if claim.expires_in is not None and claim.expires_in <= waited:
                 queries.release(self.alias, [claim], worker=self.name)
                 continue  # the next sweep cancels it
-            self.process(claim)
+            started = time.monotonic()
+            following = self.process(claim, follow=room > 0)
             self._handled += 1
             self.beat()
-        return len(batch)
+            if following is not None:
+                room -= 1
+                queue.append((following, started + self.lease_seconds))
+        return done
 
     def _housekeeping(self) -> None:
         # Claims already skip expired rows; this only records them as cancelled,
@@ -222,9 +235,53 @@ class Worker:
             logger.info("Cancelled %d expired message(s)", count)
         schedules.run_due(self.alias)
 
-    def process(self, claim: Claim) -> None:
-        if claim.lapsed and not self._resume(claim):
+    @contextmanager
+    def _transaction(self, claim: Claim, committed: list[bool]) -> Iterator[bool]:
+        """One transaction around the run and its acknowledgement, if it needs one.
+
+        The handler's own writes and the acknowledgement then either both commit
+        or neither does. A destination that writes nothing to this database gets
+        none (False): its acknowledgement is a statement of its own.
+        """
+        if claim.kind == Kind.EVENT and not getattr(
+            get_destination(claim.destination), "transactional", True
+        ):
+            yield False
             return
+        with transaction.atomic(using=self.alias):
+            # Registered first, so it runs before any hook of the handler's.
+            transaction.on_commit(lambda: committed.append(True), using=self.alias)
+            yield True
+
+    def _next_of_key(self, claim: Claim, started: float) -> Claim | None:
+        """Lease the message this acknowledgement has just made the head of its key.
+
+        In the acknowledging transaction, so it costs no commit of its own. The
+        lease runs from that transaction's start, hence not after a long run.
+        """
+        if self.stop_event.is_set() or time.monotonic() - started > self.lease_seconds / 4:
+            return None
+        found = queries.claim(
+            self.alias,
+            worker=self.name,
+            limit=1,
+            lease_seconds=self.lease_seconds,
+            block_on_dead=self._block_on_dead,
+            only=self.only,
+            skip=list(get_settings().LIMITS),  # those are claimed under their lock
+            head_of=claim.envelope.key,
+        )
+        return found[0] if found else None
+
+    def process(self, claim: Claim, *, follow: bool = False) -> Claim | None:
+        """Run one claimed message and record the outcome.
+
+        With ``follow``, a delivered message with a ``key`` also returns the next
+        message of that key, already leased, if this worker may run it now.
+        """
+        if claim.lapsed and not self._resume(claim):
+            return None
+        following: Claim | None = None
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
         token = current_delivery.set(
@@ -232,14 +289,14 @@ class Worker:
         )
         committed: list[bool] = []
         try:
-            # The handler's own writes and the acknowledgement share one
-            # transaction: either both commit or neither does.
-            with delivery_span(claim.envelope), transaction.atomic(using=self.alias):
-                # Registered first, so it runs before any hook of the handler's.
-                transaction.on_commit(lambda: committed.append(True), using=self.alias)
+            with delivery_span(claim.envelope), self._transaction(claim, committed) as shared:
                 self._dispatch(claim)
                 if not queries.mark_delivered(self.alias, claim, worker=self.name):
                     raise LeaseLost
+                if not shared:
+                    committed.append(True)
+                if follow and claim.envelope.key is not None:
+                    following = self._next_of_key(claim, started)
         except LeaseLost:
             # Rolling back undoes this run's database writes; the worker that
             # took over will produce them. Side effects outside the database
@@ -256,9 +313,9 @@ class Worker:
             # down with it, again on every redelivery.
             if not committed:
                 self._handle_failure(claim, exc)
-                return
+                return None
             logger.exception(
-                "An on_commit hook failed after %s %s was delivered",
+                "%s %s was delivered, but an on_commit hook or a later step failed",
                 claim.envelope.name,
                 claim.envelope.message_id,
             )
@@ -267,6 +324,7 @@ class Worker:
             self._delivered(claim, started, queued_for)
         finally:
             current_delivery.reset(token)
+        return following
 
     def _delivered(self, claim: Claim, started: float, queued_for: float) -> None:
         logger.debug("Delivered %s %s", claim.envelope.name, claim.envelope.message_id)

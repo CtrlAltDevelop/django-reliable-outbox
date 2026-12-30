@@ -162,7 +162,8 @@ charge.enqueue_many([{"args": [i], "unique_key": str(i)} for i in invoice_ids])
 
 Items take the same arguments as `publish` and `enqueue_with` (except `using`).
 Ids are returned in order, and that is the per-key order. `unique_key` behaves
-as for one call after another; each such item costs its own round trips, and two
+as for one call after another (items with `on_conflict="replace"` cost their own
+round trips), and two
 transactions bulk-enqueueing the same unique keys in opposite order can
 deadlock (PostgreSQL aborts one).
 
@@ -343,7 +344,9 @@ RELIABLE_OUTBOX = {
 
 A destination is any class with `deliver(envelope) -> None` that returns once
 the message is safely handed over and raises otherwise
-(`reliable_outbox.destinations.Destination` is the protocol). Kafka and Redis
+(`reliable_outbox.destinations.Destination` is the protocol). Set
+`transactional = False` on one that never touches the database, and the worker
+skips the transaction around it. Kafka and Redis
 need the `kafka` / `redis` extras. Kafka delivery waits for the broker's ack
 for each message and uses the message key as the record key, so per-key order
 carries over into partition order.
@@ -656,6 +659,8 @@ The decisions behind the guarantees are written up as ADRs in
 - [0007: `RetryLater` consumes an attempt](docs/adr/0007-retry-later-consumes-an-attempt.md)
 - [0008: cancelling keeps the row](docs/adr/0008-cancel-keeps-the-row.md)
 - [0009: message expiry](docs/adr/0009-message-expiry.md)
+- [0010: coordinating schedules and limits](docs/adr/0010-coordinating-schedules-and-limits.md)
+- [0011: following a key](docs/adr/0011-following-a-key.md)
 
 ## Development
 

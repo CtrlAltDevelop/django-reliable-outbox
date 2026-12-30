@@ -16,6 +16,10 @@ class Destination(Protocol):
 
     Implementations are built once per worker process from the ``OPTIONS`` of
     their ``DESTINATIONS`` entry and are shared between worker threads.
+
+    A class that never touches the outbox's database may set
+    ``transactional = False``: its deliveries are then acknowledged in one
+    statement instead of a transaction around ``deliver``.
     """
 
     def deliver(self, envelope: Envelope) -> None: ...

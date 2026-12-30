@@ -9,9 +9,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
-from reliable_outbox import Envelope, PermanentError, publish
+from reliable_outbox import Envelope, PermanentError, publish, queries
 from reliable_outbox.destinations import get_destination
 from reliable_outbox.destinations.kafka import KafkaDeliveryError, KafkaDestination
 from reliable_outbox.destinations.redis import RedisStreamDestination
@@ -24,6 +26,7 @@ from reliable_outbox.destinations.webhook import (
     verify_signature,
 )
 from reliable_outbox.models import OutboxMessage, Status
+from reliable_outbox.worker import Worker
 from tests.helpers import drain
 
 SECRET = "whsec-test-only"
@@ -179,6 +182,21 @@ def test_worker_delivers_through_a_configured_webhook(receiver: str) -> None:
     assert OutboxMessage.objects.get().status == Status.DELIVERED
     ((_, body),) = Receiver.requests
     assert json.loads(body)["message_id"] == str(message_id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_external_delivery_is_acknowledged_without_a_transaction(receiver: str) -> None:
+    options = {"url": receiver, "secret": SECRET}
+    backend = "reliable_outbox.destinations.webhook.WebhookDestination"
+    config = {"DESTINATIONS": {"default": {"BACKEND": backend, "OPTIONS": options}}}
+    with override_settings(RELIABLE_OUTBOX=config):
+        publish("a", {})
+        worker = Worker(batch_size=1)
+        (claim,) = queries.claim("default", worker=worker.name, limit=1, lease_seconds=60)
+        with CaptureQueriesContext(connection) as sent:
+            worker.process(claim)
+    assert len(sent) == 1  # the UPDATE alone: no BEGIN, no COMMIT
+    assert OutboxMessage.objects.get().status == Status.DELIVERED
 
 
 # --- Redis Streams ---------------------------------------------------------

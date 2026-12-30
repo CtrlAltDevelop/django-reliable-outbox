@@ -1,6 +1,6 @@
 # ADR 0003: Per-key ordering by claiming only the head of each key
 
-- Status: accepted
+- Status: accepted; the claim per message is amended by [ADR 0011](0011-following-a-key.md)
 - Date: 2026-09
 
 ## Context

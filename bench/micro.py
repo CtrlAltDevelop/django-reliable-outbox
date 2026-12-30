@@ -30,7 +30,7 @@ from django.db import connection  # noqa: E402
 from django.test import override_settings  # noqa: E402
 from django.test.utils import CaptureQueriesContext  # noqa: E402
 
-from reliable_outbox import Envelope, handler, heartbeat, job, publish, publish_many  # noqa: E402
+from reliable_outbox import Envelope, job, publish_many  # noqa: E402
 from reliable_outbox.models import OutboxMessage, Status  # noqa: E402
 from reliable_outbox.worker import Worker  # noqa: E402
 
@@ -41,16 +41,29 @@ logging.disable(logging.CRITICAL)
 def noop(n: int) -> None: ...
 
 
-@handler("bench.beat")
-def beat(envelope: Envelope) -> None:
-    for _ in range(envelope.payload["beats"]):
-        heartbeat()
-
-
 def drain() -> None:
     Worker(notify=False).run(burst=True)
     if OutboxMessage.objects.filter(status=Status.PENDING).exists():
         raise RuntimeError("messages were left behind")
+
+
+def history(rows: int = 100_000) -> None:
+    """Delivered rows awaiting cleanup, as any live table has."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO reliable_outbox_outboxmessage (message_id, kind, name, payload, headers, "
+            "key, destination, status, attempts, max_attempts, backoff, locked_by, last_error, "
+            "last_traceback, completed_at) "
+            "SELECT gen_random_uuid(), 'event', 'bench.noop', '{}', '{}', 'k' || mod(n, 1000), "
+            "'default', 'delivered', 1, 5, 'fixed', '', '', '', now() "
+            "FROM generate_series(1, %s) AS n",
+            [rows],
+        )
+
+
+def analyze() -> None:
+    with connection.cursor() as cursor:
+        cursor.execute("ANALYZE reliable_outbox_outboxmessage")
 
 
 def timed(work: Callable[[], object]) -> str:
@@ -61,13 +74,16 @@ def timed(work: Callable[[], object]) -> str:
 
 def hot_key() -> str:
     """Drain 2,000 messages that all share one key."""
+    history()
     publish_many({"event_type": "bench.noop", "payload": {}, "key": "hot"} for _ in range(2_000))
     return timed(drain)
 
 
 def unkeyed() -> str:
     """Drain 5,000 messages without a key."""
+    history()
     publish_many({"event_type": "bench.noop", "payload": {}} for _ in range(5_000))
+    analyze()
     return timed(drain)
 
 
@@ -87,12 +103,6 @@ def limits() -> str:
         return timed(lambda: [worker.run_once() for _ in range(300)])
 
 
-def heartbeats() -> str:
-    """One handler calling ``heartbeat()`` 200 times."""
-    publish("bench.beat", {"beats": 200})
-    return timed(drain)
-
-
 class Discard:
     """An external destination that costs nothing, leaving only the outbox's own work."""
 
@@ -106,10 +116,11 @@ def external() -> str:
     destination = {"default": {"BACKEND": f"{__name__}.Discard"}}
     with override_settings(RELIABLE_OUTBOX={"DESTINATIONS": destination}):
         publish_many({"event_type": "bench.noop", "payload": {}} for _ in range(5_000))
+        analyze()
         return timed(drain)
 
 
-BENCHES = {b.__name__: b for b in (unkeyed, hot_key, external, bulk_unique, limits, heartbeats)}
+BENCHES = {b.__name__: b for b in (unkeyed, hot_key, external, bulk_unique, limits)}
 
 
 def main() -> None:
@@ -122,7 +133,6 @@ def main() -> None:
         for _ in range(args.repeat):
             with connection.cursor() as cursor:
                 cursor.execute("TRUNCATE reliable_outbox_outboxmessage")
-                cursor.execute("ANALYZE reliable_outbox_outboxmessage")
             print(f"{name:>12}: {BENCHES[name]()}", flush=True)
 
 

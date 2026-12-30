@@ -1,14 +1,16 @@
 """``publish_many`` and ``Job.enqueue_many``: one call, same semantics, in order."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from django.db import connection, transaction
+from django.db.models import QuerySet
 from django.db.models.functions import Now
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 
-from reliable_outbox import publish_many
+from reliable_outbox import publish_many, publishing
 from reliable_outbox.models import OutboxMessage
 from reliable_outbox.publishing import NotInTransaction
 from tests.helpers import drain
@@ -91,6 +93,54 @@ def test_enqueue_many_dedupes_within_the_call_and_against_pending_rows() -> None
     assert ids[3] == existing
     assert len(set(ids)) == 4
     assert payload_args() == [[0], [1], [2], [5]]  # ids follow the order given
+
+
+def test_enqueue_many_with_unique_keys_takes_a_fixed_number_of_queries() -> None:
+    with CaptureQueriesContext(connection) as queries:
+        noted.enqueue_many([{"args": [i], "unique_key": str(i)} for i in range(200)])
+    assert OutboxMessage.objects.count() == 200
+    assert len(queries) <= 7
+
+
+def test_enqueue_many_falls_back_when_a_twin_finishes_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    noted.enqueue_with(args=[0], unique_key="u")
+    real = publishing._cancel_expired
+    calls: list[int] = []
+
+    def deliver_twin(rows: Any) -> None:
+        real(rows)
+        calls.append(1)
+        if len(calls) == 1:  # after the insert would conflict, before the lookup
+            monkeypatch.setattr(QuerySet, "bulk_create", insert_then_deliver)
+
+    bulk_create = QuerySet.bulk_create
+
+    def insert_then_deliver(self: Any, *args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(QuerySet, "bulk_create", bulk_create)
+        created = bulk_create(self, *args, **kwargs)
+        OutboxMessage.objects.filter(payload__args=[0]).update(status="delivered")
+        return created
+
+    monkeypatch.setattr(publishing, "_cancel_expired", deliver_twin)
+    # The fallback rolls the delivery back with its savepoint, so the twin holds again.
+    ids = noted.enqueue_many([{"args": [1], "unique_key": "u"}, {"args": [2]}])
+
+    assert len(set(ids)) == 2
+    assert payload_args() == [[0], [2]]
+
+
+def test_enqueue_many_repeat_of_an_expired_item_is_written_afresh() -> None:
+    past = datetime.now(UTC) - timedelta(seconds=1)
+    first, second = noted.enqueue_many(
+        [
+            {"args": [1], "unique_key": "u", "expires_at": past},
+            {"args": [2], "unique_key": "u"},
+        ]
+    )
+    assert first != second
+    assert OutboxMessage.objects.get(message_id=second).status == "pending"
 
 
 def test_enqueue_many_replace_keeps_the_last() -> None:

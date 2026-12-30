@@ -121,6 +121,8 @@ class WebhookDestination:
     both. Old last, because receivers on 0.3 read only the last signature.
     """
 
+    transactional = False
+
     def __init__(
         self,
         *,

@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Performance
+
+Measured with the new `bench/micro.py`, before and after on one machine.
+
+- A backlog on one `key` drains about 3 times faster: an acknowledgement also
+  claims the next message of its key when the batch has room (ADR 0011).
+- Webhook, Kafka and Redis deliveries take about half the time in the worker:
+  they are acknowledged in one statement instead of a transaction. A custom
+  destination that writes nothing to the database can opt in with
+  `transactional = False`.
+- `enqueue_many` and `publish_many` with `unique_key`: 10 queries instead of
+  6,000 for 2,000 jobs, 1.9 s to 0.1 s.
+- Claiming with many names in `LIMITS` asks for all of them in one query: 6
+  times faster with 20 idle names.
+
 ### Fixed
 
 - A message that kills its worker on every run (out of memory, `os._exit`) is

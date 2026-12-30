@@ -47,9 +47,7 @@ def write_message(*, using: str | None, **message: Any) -> uuid.UUID:
     fields, on_conflict = _row(**message)
     manager = OutboxMessage.objects.using(alias)
     if fields["unique_key"] is None:
-        manager.create(**fields)
-        message_id: uuid.UUID = fields["message_id"]
-        return message_id
+        return _write_one(manager, fields)
     return _write_unique(manager, fields, on_conflict=on_conflict)
 
 
@@ -59,7 +57,7 @@ _BULK_BATCH = 1000
 def write_many(messages: list[dict[str, Any]], *, using: str | None) -> list[uuid.UUID]:
     """Insert many rows, all or none, ids ascending in the order given.
 
-    Runs of rows without a ``unique_key`` share one INSERT.
+    Rows share one INSERT, except those with ``on_conflict="replace"``.
     """
     if not messages:
         return []
@@ -67,21 +65,82 @@ def write_many(messages: list[dict[str, Any]], *, using: str | None) -> list[uui
     rows = [_row(**message) for message in messages]  # reject before writing any
     manager = OutboxMessage.objects.using(alias)
     ids: list[uuid.UUID] = []
-    batch: list[OutboxMessage] = []
+    batch: list[dict[str, Any]] = []
     with transaction.atomic(using=alias):
         for fields, on_conflict in rows:
-            if fields["unique_key"] is None:
-                batch.append(OutboxMessage(**fields))
-                ids.append(fields["message_id"])
+            if fields["unique_key"] is None or on_conflict == "skip":
+                batch.append(fields)
                 continue
             # Flush first: per-key order is id order.
-            manager.bulk_create(batch, batch_size=_BULK_BATCH)
+            ids += _write_batch(manager, batch)
             batch = []
-            # shortcut: one round trip per unique row, so each settles exactly
-            # as enqueue_with would; batch them if bulk unique jobs get slow.
             ids.append(_write_unique(manager, fields, on_conflict=on_conflict))
-        manager.bulk_create(batch, batch_size=_BULK_BATCH)
+        ids += _write_batch(manager, batch)
     return ids
+
+
+class _Unsettled(Exception):
+    """A twin finished between the insert and the lookup."""
+
+
+def _write_batch(
+    manager: models.QuerySet[OutboxMessage], rows: list[dict[str, Any]]
+) -> list[uuid.UUID]:
+    """Insert rows together, each keeping an existing pending twin instead of itself."""
+    pairs = [(r["name"], r["unique_key"]) for r in rows if r["unique_key"] is not None]
+    if not pairs:
+        manager.bulk_create([OutboxMessage(**r) for r in rows], batch_size=_BULK_BATCH)
+        return [r["message_id"] for r in rows]
+    # A repeat within the call replaces an already expired first one.
+    repeats = len(set(pairs)) < len(pairs) and any(r["expires_at"] is not None for r in rows)
+    try:
+        if repeats:
+            raise _Unsettled
+        ids: list[uuid.UUID] = []
+        # A savepoint, so falling back writes the whole batch again, in order.
+        with transaction.atomic(using=manager.db):
+            for start in range(0, len(rows), _BULK_BATCH):
+                ids += _insert_or_find(manager, rows[start : start + _BULK_BATCH])
+        return ids
+    except _Unsettled:
+        return [_write_one(manager, r) for r in rows]
+
+
+def _insert_or_find(
+    manager: models.QuerySet[OutboxMessage], rows: list[dict[str, Any]]
+) -> list[uuid.UUID]:
+    keys: dict[str, list[str]] = {}
+    for row in rows:
+        if row["unique_key"] is not None:
+            keys.setdefault(row["name"], []).append(row["unique_key"])
+    if not keys:
+        manager.bulk_create([OutboxMessage(**r) for r in rows])
+        return [r["message_id"] for r in rows]
+    twins = models.Q()
+    for name, unique_keys in keys.items():
+        twins |= models.Q(name=name, unique_key__in=unique_keys)
+    pending = manager.filter(twins, status=Status.PENDING)
+    _cancel_expired(pending)
+    manager.bulk_create([OutboxMessage(**r) for r in rows], ignore_conflicts=True)
+    found = {
+        (name, unique_key): message_id
+        for name, unique_key, message_id in pending.values_list("name", "unique_key", "message_id")
+    }
+    try:
+        return [
+            r["message_id"] if r["unique_key"] is None else found[r["name"], r["unique_key"]]
+            for r in rows
+        ]
+    except KeyError:
+        raise _Unsettled from None
+
+
+def _write_one(manager: models.QuerySet[OutboxMessage], fields: dict[str, Any]) -> uuid.UUID:
+    if fields["unique_key"] is not None:
+        return _write_unique(manager, fields, on_conflict="skip")
+    manager.create(**fields)
+    message_id: uuid.UUID = fields["message_id"]
+    return message_id
 
 
 def _join(using: str | None, name: str) -> str:
@@ -164,12 +223,7 @@ def _write_unique(
     message_id: uuid.UUID = fields["message_id"]
     twin = {"name": fields["name"], "unique_key": fields["unique_key"], "status": "pending"}
     # An expired twin must not hold the key against a fresh call.
-    manager.filter(**twin, expires_at__lte=Now()).filter(_unleased()).update(
-        status=Status.CANCELLED,
-        completed_at=Now(),
-        cancelled_by="expiry",
-        cancel_reason="expired",
-    )
+    _cancel_expired(manager.filter(**twin))
     # The twin can be delivered between our failed insert and the lookup, so
     # try again; the next insert then succeeds.
     for _ in range(_UNIQUE_ATTEMPTS):
@@ -206,6 +260,15 @@ def _write_unique(
                 continue  # delivered in the meantime: insert a fresh row
         return existing
     raise RuntimeError(f"Could not settle unique message {fields['name']!r}; try again.")
+
+
+def _cancel_expired(rows: models.QuerySet[OutboxMessage]) -> None:
+    rows.filter(_unleased(), expires_at__lte=Now()).update(
+        status=Status.CANCELLED,
+        completed_at=Now(),
+        cancelled_by="expiry",
+        cancel_reason="expired",
+    )
 
 
 def _unleased() -> models.Q:

@@ -2,14 +2,15 @@
 
 import threading
 from collections import defaultdict
+from datetime import timedelta
 
 import pytest
 from django.db import connection
 from django.test import override_settings
 
-from reliable_outbox import publish
+from reliable_outbox import publish, queries
 from reliable_outbox.models import OutboxMessage, Status
-from reliable_outbox.operations import requeue
+from reliable_outbox.operations import pause, requeue
 from reliable_outbox.worker import Worker
 from tests.helpers import drain, due_soon, make_messages, statuses
 from tests.testapp.models import Handled
@@ -69,9 +70,68 @@ def test_same_key_runs_in_insertion_order_across_many_workers() -> None:
 def test_only_the_head_of_a_key_is_claimable() -> None:
     make_messages(3, key=lambda i: "k")
     make_messages(2)  # unkeyed
-    claimed = Worker(batch_size=10).run_once()
+    claims = queries.claim("default", worker="w", limit=10, lease_seconds=60)
     # key "k" contributes only its head; both unkeyed messages go alongside it.
-    assert claimed == 3
+    assert [c.envelope.key for c in claims] == ["k", None, None]
+
+
+def test_a_batch_with_room_follows_a_key_without_overtaking_a_failure() -> None:
+    make_messages(4, key=lambda i: "k", payload=lambda i: {"seq": i, "fail_attempts": i == 2})
+
+    assert Worker(batch_size=10).run_once() == 3
+
+    # #2 failed, so #3 was never claimed.
+    assert handled_order() == {"k": [0, 1]}
+    waiting = OutboxMessage.objects.filter(status=Status.PENDING).order_by("id")
+    assert list(waiting.values_list("attempts", "locked_until")) == [(1, None), (0, None)]
+
+
+def test_following_a_key_stays_within_the_batch_size() -> None:
+    make_messages(5, key=lambda i: "k")
+    assert Worker(batch_size=3).run_once() == 3
+    assert statuses() == {"delivered": 3, "pending": 2}
+
+
+def test_following_a_key_respects_filters_pauses_and_due_times() -> None:
+    publish("test.record", {"seq": 1}, key="a")
+    publish("audit.a", {}, key="a")
+    publish("test.record", {"seq": 2}, key="b")
+    publish("audit.b", {}, key="b", delay=timedelta(hours=1))
+    publish("test.record", {"seq": 3}, key="c")
+    publish("audit.c", {}, key="c")
+    pause(name="audit.c")
+
+    Worker(names=["test.*"]).run(burst=True)
+    assert OutboxMessage.objects.filter(status=Status.PENDING, attempts=0).count() == 3
+
+    Worker().run(burst=True)
+    pending = OutboxMessage.objects.filter(status=Status.PENDING).order_by("id")
+    assert list(pending.values_list("name", flat=True)) == ["audit.b", "audit.c"]
+
+
+@override_settings(RELIABLE_OUTBOX={"LIMITS": {"test.record": {"rate": "2/h"}}})
+def test_following_a_key_does_not_bypass_limits() -> None:
+    make_messages(5, key=lambda i: "k")
+    Worker().run(burst=True)
+    assert statuses() == {"delivered": 2, "pending": 3}
+
+
+def test_a_failed_acknowledgement_leaves_the_next_of_its_key_unclaimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_messages(2, key=lambda i: "k")
+    real = Worker._next_of_key
+
+    def then_fail(self: Worker, claim: queries.Claim, started: float) -> queries.Claim | None:
+        assert real(self, claim, started) is not None
+        raise RuntimeError("the transaction does not commit")
+
+    monkeypatch.setattr(Worker, "_next_of_key", then_fail)
+    Worker().run_once()
+
+    assert not Handled.objects.exists()
+    rows = OutboxMessage.objects.order_by("id").values_list("status", "attempts", "locked_until")
+    assert list(rows) == [("pending", 1, None), ("pending", 0, None)]
 
 
 @override_settings(RELIABLE_OUTBOX={"BACKOFF_BASE_SECONDS": 60, "BACKOFF_MAX_SECONDS": 60})

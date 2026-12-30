@@ -79,6 +79,14 @@ RETURNING u.id, u.attempts, u.kind, u.destination, u.backoff, u.message_id, u.na
           starts_with(u.last_error, '{started}' || (u.attempts - 1) || ' ')
 """
 
+_HEAD_OF = """
+      AND m.id = (
+            SELECT h.id FROM {table} AS h
+            WHERE h.key = %(head_of)s AND h.status IN ({blocking})
+              AND (h.expires_at IS NULL OR h.expires_at > now() OR h.locked_until >= now())
+            ORDER BY h.id LIMIT 1
+      )"""
+
 # Followed by the attempt's number and a space, in last_error.
 _STARTED = "WorkerLost: attempt "
 
@@ -149,6 +157,7 @@ def claim(
     only: ClaimFilter = NO_FILTER,
     name: str | None = None,
     skip: list[str] | None = None,
+    head_of: str | None = None,
 ) -> list[Claim]:
     """Lease up to ``limit`` due messages to ``worker``: highest priority, then oldest.
 
@@ -156,6 +165,9 @@ def claim(
     waiting on, or double-claiming, each other's rows. The attempt counter goes
     up at claim time, not on failure, so a message that kills its worker every
     time still runs out of attempts instead of looping forever.
+
+    ``head_of`` limits the claim to the oldest unfinished message of that key,
+    found by its index rather than by walking the backlog.
     """
     filters, params = only.sql()
     if name is not None:
@@ -165,6 +177,9 @@ def claim(
         filters += "\n      AND m.name <> ALL(%(skip)s)"
         params["skip"] = skip
     blocking = _BLOCK_ON_DEAD if block_on_dead else _SKIP_DEAD
+    if head_of is not None:
+        filters += _HEAD_OF.format(table=TABLE, blocking=blocking)
+        params["head_of"] = head_of
     sql = _CLAIM.format(
         table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters, started=_STARTED
     )

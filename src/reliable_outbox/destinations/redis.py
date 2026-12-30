@@ -17,6 +17,8 @@ class RedisStreamDestination:
     crash; the outbox only guarantees the hand-over happened.
     """
 
+    transactional = False
+
     def __init__(
         self,
         *,
