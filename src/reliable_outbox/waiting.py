@@ -77,6 +77,7 @@ class NotifyWaiter:
         try:
             if self._conn is None:
                 self._conn = self._connect()
+                return  # look again: what committed before LISTEN was not announced to us
             while not self._stop.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

@@ -107,7 +107,8 @@ def verify_signature(
     except (KeyError, ValueError):
         return False
     current = time.time() if now is None else now
-    if abs(current - timestamp) > tolerance:
+    # Compared, not subtracted: an absurdly long integer overflows a float.
+    if not current - tolerance <= timestamp <= current + tolerance:
         return False
     expected = [_mac(body, key, timestamp).encode() for key in _secrets(secret)]
     return any(hmac.compare_digest(e, r) for e in expected for r in received)

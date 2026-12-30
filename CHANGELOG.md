@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A message that kills its worker on every run (out of memory, `os._exit`) is
+  now dead-lettered once its attempts are used up. It used to be claimed again
+  forever. Messages that merely shared a batch with it still get their runs.
+- `sys.exit()` in a handler or job fails that message instead of stopping the
+  worker, and so does an exception whose text cannot be produced.
+- `outbox_worker --concurrency N` stops with an error when one of its threads
+  crashes, instead of carrying on with fewer.
+- An `on_commit` hook that raises after a delivery is logged as such; the
+  delivery is counted and no lost lease is reported.
+- A message committed just before a new worker starts listening no longer waits
+  a whole `POLL_INTERVAL`.
+- `verify_signature` returns False for an absurdly large timestamp instead of
+  raising `OverflowError`.
+- Infinite and NaN values are rejected in numeric settings and worker options.
+
 ## [0.4.1] - 2026-12-27
 
 - Search engines: canonical URL on the published web page.

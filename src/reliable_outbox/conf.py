@@ -140,6 +140,7 @@ def _positive(name: str, value: object, *, integer: bool = False) -> None:
         or not isinstance(value, int | float)
         or (integer and not isinstance(value, int))
         or value <= 0
+        or not math.isfinite(value)
     ):
         noun = "a positive integer" if integer else "a positive number"
         raise ImproperlyConfigured(f"{SETTING_NAME}[{name!r}] must be {noun}, got {value!r}.")

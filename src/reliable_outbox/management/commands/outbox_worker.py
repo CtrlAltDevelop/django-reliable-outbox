@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -7,6 +8,8 @@ from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from reliable_outbox.shutdown import install_signal_handlers
 from reliable_outbox.worker import Worker, default_worker_name
+
+logger = logging.getLogger(__name__)
 
 # Joining with a timeout keeps the main thread responsive to signals: on
 # Windows a bare join() blocks Ctrl+C until the thread exits.
@@ -97,6 +100,18 @@ class Command(BaseCommand):
             ]
         except ValueError as exc:
             raise CommandError(str(exc)) from exc
+        crashed: list[BaseException] = []
+
+        def run(worker: Worker) -> None:
+            try:
+                worker.run(burst=options["burst"])
+            except BaseException as exc:
+                # Not one of a message's failures but the worker's own. Stop them
+                # all, so a supervisor sees it instead of a quietly smaller pool.
+                logger.exception("Worker %s crashed", worker.name)
+                crashed.append(exc)
+                stop.set()
+
         restore = install_signal_handlers(stop)
         try:
             if concurrency == 1:
@@ -105,12 +120,7 @@ class Command(BaseCommand):
             threads = [
                 # Daemon, so a second signal really exits instead of waiting
                 # on in-flight messages; their leases expire like a crash.
-                threading.Thread(
-                    target=worker.run,
-                    kwargs={"burst": options["burst"]},
-                    name=worker.name,
-                    daemon=True,
-                )
+                threading.Thread(target=run, args=(worker,), name=worker.name, daemon=True)
                 for worker in workers
             ]
             for thread in threads:
@@ -118,6 +128,8 @@ class Command(BaseCommand):
             for thread in threads:
                 while thread.is_alive():
                     thread.join(_JOIN_SLICE)
+            if crashed:
+                raise CommandError(f"A worker thread crashed: {crashed[0]!r}") from crashed[0]
         finally:
             stop.set()
             restore()

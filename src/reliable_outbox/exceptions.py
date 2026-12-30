@@ -16,6 +16,10 @@ class LeaseLost(Exception):
     """Our lease expired and another worker re-claimed the message mid-run."""
 
 
+class WorkerLost(Exception):
+    """Every attempt ended with the worker dying or losing its lease mid-run."""
+
+
 class JobTimeout(TimeoutError):
     """A job ran past its ``timeout``. Retried like any other failure."""
 

@@ -34,6 +34,10 @@ class Claim:
     expires_in: float | None = None
     """Seconds left, by the database clock, when the message was claimed."""
     priority: int = 0
+    lapsed: bool = False
+    """The previous claim ended with its lease running out: a crash, or a slow run."""
+    lost_run: bool = False
+    """Lapsed, and that attempt had been marked by ``mark_started``: it did run."""
 
 
 # A keyed message is claimable only while no older message with the same key
@@ -44,7 +48,7 @@ class Claim:
 # only orders the candidates: it cannot lift a message past an older one of its key.
 _CLAIM = """
 WITH claimable AS (
-    SELECT m.id
+    SELECT m.id, m.locked_until IS NOT NULL AS lapsed
     FROM {table} AS m
     WHERE m.status = 'pending'
       AND m.run_at <= now()
@@ -71,8 +75,12 @@ FROM claimable
 WHERE u.id = claimable.id
 RETURNING u.id, u.attempts, u.kind, u.destination, u.backoff, u.message_id, u.name,
           u.payload::text, u.headers::text, u.key, u.max_attempts, u.created_at, u.priority,
-          extract(epoch FROM u.expires_at - now())::float8
+          extract(epoch FROM u.expires_at - now())::float8, claimable.lapsed,
+          starts_with(u.last_error, '{started}' || (u.attempts - 1) || ' ')
 """
+
+# Followed by the attempt's number and a space, in last_error.
+_STARTED = "WorkerLost: attempt "
 
 # Literal status lists, not parameters, so the planner can match the partial
 # index on (key, id) WHERE status IN ('pending', 'dead').
@@ -157,7 +165,9 @@ def claim(
         filters += "\n      AND m.name <> ALL(%(skip)s)"
         params["skip"] = skip
     blocking = _BLOCK_ON_DEAD if block_on_dead else _SKIP_DEAD
-    sql = _CLAIM.format(table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters)
+    sql = _CLAIM.format(
+        table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters, started=_STARTED
+    )
     params.update(limit=limit, lease=lease_seconds, worker=worker)
     with connections[alias].cursor() as cursor:
         cursor.execute(sql, params)
@@ -175,6 +185,8 @@ def claim(
             backoff=row[4],
             expires_in=row[13],
             priority=row[12],
+            lapsed=row[14],
+            lost_run=row[14] and row[15],
             envelope=Envelope(
                 message_id=row[5],
                 kind=row[2],
@@ -213,6 +225,24 @@ def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
 def _storable(text: str) -> str:
     """PostgreSQL text holds neither NUL nor lone surrogates; error messages may."""
     return text.replace("\x00", "\\x00").encode(errors="backslashreplace").decode()
+
+
+def mark_started(alias: str, claim: Claim, *, worker: str) -> bool:
+    """Record, before a run that follows a lapsed lease, that this attempt began.
+
+    A batch's other messages lapse with the one that killed the worker. Only
+    this mark tells them apart, so only a message that keeps killing workers
+    runs out of attempts for it.
+    """
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"UPDATE {TABLE} SET last_error = %(error)s WHERE {_FENCE}",
+            {
+                "error": f"{_STARTED}{claim.attempts} began after one that never finished",
+                **_fence(claim, worker),
+            },
+        )
+        return bool(cursor.rowcount == 1)
 
 
 def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:

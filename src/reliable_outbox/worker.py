@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 import random
 import socket
@@ -21,7 +22,7 @@ from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
-from .exceptions import LeaseLost, PermanentError, RetryLater
+from .exceptions import LeaseLost, PermanentError, RetryLater, WorkerLost
 from .jobs import UnknownJob, get_job
 from .leases import Delivery, current_delivery
 from .models import Kind
@@ -49,6 +50,13 @@ def _warn_timeout_beyond_lease(name: str, timeout: float, lease: float) -> None:
 
 def default_worker_name(index: int = 0) -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{index}"[:_NAME_LIMIT]
+
+
+def _describe(exc: BaseException) -> str:
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except Exception:  # its __str__ is broken too
+        return f"{type(exc).__name__}: (unprintable)"
 
 
 class Worker:
@@ -84,7 +92,9 @@ class Worker:
         self.poll_interval = config.POLL_INTERVAL if poll_interval is None else poll_interval
         if len(self.name) > _NAME_LIMIT:
             raise ValueError(f"Worker name must be at most {_NAME_LIMIT} characters.")
-        if self.batch_size < 1 or self.lease_seconds <= 0 or self.poll_interval <= 0:
+        if self.batch_size < 1 or not all(
+            math.isfinite(value) and value > 0 for value in (self.lease_seconds, self.poll_interval)
+        ):
             raise ValueError("batch_size, lease_seconds and poll_interval must be positive.")
         if max_messages is not None and max_messages < 1:
             raise ValueError("max_messages must be positive.")
@@ -213,15 +223,20 @@ class Worker:
         schedules.run_due(self.alias)
 
     def process(self, claim: Claim) -> None:
+        if claim.lapsed and not self._resume(claim):
+            return
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
         token = current_delivery.set(
             Delivery(self.alias, claim, self.name, self.lease_seconds, self.beat)
         )
+        committed: list[bool] = []
         try:
             # The handler's own writes and the acknowledgement share one
             # transaction: either both commit or neither does.
             with delivery_span(claim.envelope), transaction.atomic(using=self.alias):
+                # Registered first, so it runs before any hook of the handler's.
+                transaction.on_commit(lambda: committed.append(True), using=self.alias)
                 self._dispatch(claim)
                 if not queries.mark_delivered(self.alias, claim, worker=self.name):
                     raise LeaseLost
@@ -234,18 +249,41 @@ class Worker:
                 claim.envelope.name,
                 claim.envelope.message_id,
             )
-        except Exception as exc:
-            self._handle_failure(claim, exc)
-        else:
-            logger.debug("Delivered %s %s", claim.envelope.name, claim.envelope.message_id)
-            message_delivered.send_robust(
-                sender=type(self),
-                envelope=claim.envelope,
-                duration=time.monotonic() - started,
-                queued_for=max(queued_for, 0.0),
+        except KeyboardInterrupt:
+            raise  # a second shutdown signal: stop now, the lease will expire
+        except BaseException as exc:
+            # BaseException, or sys.exit() in a handler would take the worker
+            # down with it, again on every redelivery.
+            if not committed:
+                self._handle_failure(claim, exc)
+                return
+            logger.exception(
+                "An on_commit hook failed after %s %s was delivered",
+                claim.envelope.name,
+                claim.envelope.message_id,
             )
+            self._delivered(claim, started, queued_for)
+        else:
+            self._delivered(claim, started, queued_for)
         finally:
             current_delivery.reset(token)
+
+    def _delivered(self, claim: Claim, started: float, queued_for: float) -> None:
+        logger.debug("Delivered %s %s", claim.envelope.name, claim.envelope.message_id)
+        message_delivered.send_robust(
+            sender=type(self),
+            envelope=claim.envelope,
+            duration=time.monotonic() - started,
+            queued_for=max(queued_for, 0.0),
+        )
+
+    def _resume(self, claim: Claim) -> bool:
+        """Whether to run a message whose last claim lapsed. False: out of attempts."""
+        if claim.lost_run and claim.attempts > claim.envelope.max_attempts:
+            last = claim.attempts - 1
+            self._handle_failure(claim, WorkerLost(f"no run finished; the last was number {last}"))
+            return False
+        return queries.mark_started(self.alias, claim, worker=self.name)
 
     def _dispatch(self, claim: Claim) -> None:
         if claim.kind == Kind.JOB:
@@ -261,7 +299,7 @@ class Worker:
             resolve(destination.deliver(claim.envelope))  # type: ignore[func-returns-value]
 
     @staticmethod
-    def _is_permanent(claim: Claim, exc: Exception) -> bool:
+    def _is_permanent(claim: Claim, exc: BaseException) -> bool:
         if claim.kind == Kind.JOB:
             try:
                 return get_job(claim.envelope.name).is_permanent(exc)
@@ -269,9 +307,9 @@ class Worker:
                 pass  # a deploy in progress: fall through and let it retry
         return isinstance(exc, PermanentError)
 
-    def _handle_failure(self, claim: Claim, exc: Exception) -> None:
+    def _handle_failure(self, claim: Claim, exc: BaseException) -> None:
         envelope = claim.envelope
-        error = f"{type(exc).__name__}: {exc}"
+        error = _describe(exc)
         trace = "".join(traceback.format_exception(exc))[-_TRACEBACK_LIMIT:]
         if self._is_permanent(claim, exc) or claim.attempts >= envelope.max_attempts:
             recorded = queries.mark_dead(
