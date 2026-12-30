@@ -6,7 +6,9 @@ from typing import Any
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError, CommandParser
+from django.db import transaction
 
+from reliable_outbox.conf import get_settings
 from reliable_outbox.jobs import UnknownJob, get_job
 from reliable_outbox.management.selection import seconds
 from reliable_outbox.publishing import publish
@@ -37,7 +39,9 @@ class Command(BaseCommand):
         delay = None if options["delay"] is None else seconds(options["delay"], "--delay")
         send = self._enqueue if options["job"] else self._publish
         try:
-            message_id = send(payload, delay, options)
+            # REQUIRE_TRANSACTION is about application code, not this command.
+            with transaction.atomic(using=options["database"] or get_settings().DATABASE):
+                message_id = send(payload, delay, options)
         except (ValueError, UnknownJob, ImproperlyConfigured) as exc:
             raise CommandError(str(exc)) from exc
         self.stdout.write(str(message_id))

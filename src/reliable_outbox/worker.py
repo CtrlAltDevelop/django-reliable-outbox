@@ -26,7 +26,7 @@ from .awaiting import resolve
 from .backoff import retry_delay
 from .breaker import get_breaker, open_destinations
 from .conf import get_settings
-from .destinations import get_destination
+from .destinations import get_destination, is_transactional
 from .envelope import Envelope, running
 from .exceptions import CancelMessage, LeaseLost, PermanentError, RetryLater, WorkerLost
 from .execution import execute
@@ -274,8 +274,8 @@ class Worker:
         or neither does. A destination that writes nothing to this database gets
         none (False): its acknowledgement is a statement of its own.
         """
-        external = claim.kind == Kind.EVENT and not getattr(
-            get_destination(claim.destination), "transactional", True
+        external = claim.kind == Kind.EVENT and not is_transactional(
+            get_destination(claim.destination)
         )
         if external and not load_middleware():  # middleware may write to the database
             yield False

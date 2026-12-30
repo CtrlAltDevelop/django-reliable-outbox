@@ -8,7 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 Run `migrate` (0012, a nullable column, no table rewrite) before upgrading web
 and worker processes. Upgrade every worker before you use the new job chains:
-a 0.4 worker runs the first job and drops the rest.
+a 0.4 worker runs the first job and drops the rest. To go back to 0.4, let
+unfinished chains drain, then just install it (the extra column is harmless), or
+reverse to migration 0011 afterwards, which deletes the stored results.
 
 ### Added
 
@@ -52,17 +54,18 @@ a 0.4 worker runs the first job and drops the rest.
 
 ### Changed
 
-Measured with the new `bench/micro.py`, before and after on one machine.
+Measured with the new `bench/micro.py`, 0.4.1 and this version by turns on one
+machine.
 
 - A backlog on one `key` drains about 3 times faster: an acknowledgement also
   claims the next message of its key when the batch has room (ADR 0011).
-- Webhook, Kafka and Redis deliveries take about half the time in the worker:
+- Webhook, Kafka and Redis deliveries take about a third less time in the worker:
   they are acknowledged in one statement instead of a transaction. A custom
   destination that writes nothing to the database can opt in with
   `transactional = False`.
 - `enqueue_many` and `publish_many` with `unique_key`: 10 queries instead of
   6,000 for 2,000 jobs, 1.9 s to 0.1 s.
-- Claiming with many names in `LIMITS` asks for all of them in one query: 6
+- Claiming with many names in `LIMITS` asks for all of them in one query: 5
   times faster with 20 idle names.
 
 ### Fixed

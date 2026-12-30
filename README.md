@@ -203,7 +203,8 @@ before anything is written. Like all signals it misses `QuerySet.update` and
 
 **From async code**, `await apublish(...)` and `await some_job.aenqueue(...)`
 commit on their own. To publish together with other writes, put both in one
-`sync_to_async` function with `transaction.atomic()`.
+`sync_to_async` function with `transaction.atomic()`, which is also the only way
+under `REQUIRE_TRANSACTION`.
 
 ### Jobs
 
@@ -411,7 +412,7 @@ A destination is any class with `deliver(envelope) -> None` that returns once
 the message is safely handed over and raises otherwise
 (`reliable_outbox.destinations.Destination` is the protocol). Set
 `transactional = False` on one that never touches the database, and the worker
-skips the transaction around it. Kafka and Redis
+skips the transaction around it (a subclass has to say so itself). Kafka and Redis
 need the `kafka` / `redis` extras. Kafka delivery waits for the broker's ack
 for each message and uses the message key as the record key, so per-key order
 carries over into partition order.

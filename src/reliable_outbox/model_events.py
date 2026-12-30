@@ -44,6 +44,7 @@ def publish_model_events(
     def send(event: str, instance: models.Model) -> None:
         if event not in wanted:
             return
+        require_transaction(instance)
         publish(
             f"{name}.{event}",
             {"id": instance.pk} if payload is None else payload(instance),
@@ -51,10 +52,15 @@ def publish_model_events(
             destination=destination,
         )
 
-    def before_save(sender: Any, raw: bool, **kwargs: Any) -> None:
-        connection = transaction.get_connection(get_settings().DATABASE)
-        if not raw and not connection.in_atomic_block:
-            raise NotInTransaction(f"{sender.__name__} publishes events; save it in atomic().")
+    def require_transaction(instance: models.Model) -> None:
+        if not transaction.get_connection(get_settings().DATABASE).in_atomic_block:
+            raise NotInTransaction(
+                f"{type(instance).__name__} publishes events; change it in atomic()."
+            )
+
+    def before_save(instance: models.Model, raw: bool, **kwargs: Any) -> None:
+        if not raw:
+            require_transaction(instance)
 
     def saved(instance: models.Model, created: bool, raw: bool, **kwargs: Any) -> None:
         if not raw:  # a fixture being loaded is not news

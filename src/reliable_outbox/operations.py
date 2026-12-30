@@ -441,7 +441,9 @@ def trigger_schedule(name: str, *, using: str | None = None) -> UUID:
     config = get_settings().SCHEDULES.get(name)
     if config is None:
         raise LookupError(f"SCHEDULES has no {name!r} entry.")
-    return schedules.enqueue(using or get_settings().DATABASE, name, config)
+    alias = using or get_settings().DATABASE
+    with transaction.atomic(using=alias):  # REQUIRE_TRANSACTION is about application code
+        return schedules.enqueue(alias, name, config)
 
 
 def cleanup(

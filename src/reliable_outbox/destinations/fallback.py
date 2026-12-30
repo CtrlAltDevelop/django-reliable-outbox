@@ -14,7 +14,7 @@ from reliable_outbox.envelope import Envelope
 from reliable_outbox.exceptions import CancelMessage, LeaseLost, PermanentError
 from reliable_outbox.leases import current_delivery
 
-from . import get_destination
+from . import get_destination, is_transactional
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class FallbackDestination:
             if configured[name].backend.rpartition(".")[2] == type(self).__name__:
                 raise ValueError("A FallbackDestination cannot contain another one.")
         self._targets = [(name, get_destination(name)) for name in names]
-        self.transactional = any(_transactional(target) for _, target in self._targets)
+        self.transactional = any(is_transactional(target) for _, target in self._targets)
 
     def deliver(self, envelope: Envelope) -> None:
         delivery = current_delivery.get()
@@ -47,7 +47,7 @@ class FallbackDestination:
         last = len(self._targets) - 1
         for index, (name, target) in enumerate(self._targets):
             # A savepoint, so what a failed one wrote does not commit with the next.
-            block = transaction.atomic(using=alias) if _transactional(target) else nullcontext()
+            block = transaction.atomic(using=alias) if is_transactional(target) else nullcontext()
             try:
                 with block:
                     resolve(target.deliver(envelope))  # type: ignore[func-returns-value]
@@ -63,7 +63,3 @@ class FallbackDestination:
                     envelope.message_id,
                     exc_info=True,
                 )
-
-
-def _transactional(target: object) -> bool:
-    return bool(getattr(target, "transactional", True))

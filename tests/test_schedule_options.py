@@ -129,6 +129,18 @@ def test_a_schedule_can_wait_for_its_previous_run(overlap: bool, expected: int) 
 
 
 @pytest.mark.django_db(transaction=True)
+@override_settings(
+    RELIABLE_OUTBOX={
+        "REQUIRE_TRANSACTION": True,
+        "SCHEDULES": {"s": {"event": "test.record", "every": 60}},
+    }
+)
+def test_a_schedule_can_be_run_where_code_must_use_a_transaction() -> None:
+    trigger_schedule("s")
+    assert OutboxMessage.objects.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
 def test_a_schedule_can_be_listed_and_run_by_hand() -> None:
     def command(*args: str) -> str:
         out = StringIO()

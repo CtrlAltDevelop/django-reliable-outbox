@@ -11,9 +11,9 @@ from django.utils.module_loading import import_string
 
 from reliable_outbox.conf import SETTING_NAME, get_settings
 
-from .base import Destination
+from .base import Destination, is_transactional
 
-__all__ = ["Destination", "get_destination"]
+__all__ = ["Destination", "get_destination", "is_transactional"]
 
 
 @cache

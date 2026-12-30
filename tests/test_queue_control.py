@@ -176,6 +176,12 @@ def test_send_publishes_events_and_enqueues_jobs() -> None:
     assert OutboxMessage.objects.get(status="pending").priority == 5  # the job's own default
 
 
+@override_settings(RELIABLE_OUTBOX={"REQUIRE_TRANSACTION": True})
+def test_send_works_where_code_must_use_a_transaction() -> None:
+    output("outbox_send", "test.record", "{}")
+    assert OutboxMessage.objects.count() == 1
+
+
 def test_stats_can_be_broken_down_by_name() -> None:
     make_messages(3)
     publish("test.permanent", {}, max_attempts=1)

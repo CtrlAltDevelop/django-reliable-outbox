@@ -28,6 +28,7 @@ from reliable_outbox.destinations.webhook import (
 from reliable_outbox.models import OutboxMessage, Status
 from reliable_outbox.worker import Worker
 from tests.helpers import drain
+from tests.testapp.models import Handled
 
 SECRET = "whsec-test-only"
 
@@ -197,6 +198,26 @@ def test_an_external_delivery_is_acknowledged_without_a_transaction(receiver: st
             worker.process(claim)
     assert len(sent) == 1  # the UPDATE alone: no BEGIN, no COMMIT
     assert OutboxMessage.objects.get().status == Status.DELIVERED
+
+
+class AuditedWebhook(WebhookDestination):
+    """A user's subclass that also writes to the database."""
+
+    def deliver(self, envelope: Envelope) -> None:
+        Handled.objects.create(name="audit")
+        super().deliver(envelope)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_subclass_that_writes_keeps_its_transaction(receiver: str) -> None:
+    Receiver.status = 503
+    backend = f"{__name__}.AuditedWebhook"
+    options = {"url": receiver, "secret": SECRET}
+    config = {"DESTINATIONS": {"default": {"BACKEND": backend, "OPTIONS": options}}}
+    with override_settings(RELIABLE_OUTBOX=config):
+        publish("a", {})
+        Worker().run_once()
+    assert not Handled.objects.exists()  # rolled back with the failed delivery
 
 
 # --- Redis Streams ---------------------------------------------------------
