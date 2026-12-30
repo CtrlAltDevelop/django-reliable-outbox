@@ -248,7 +248,8 @@ until it is `finished`. A result lives as long as its row (`outbox_cleanup`).
 
 **Chains.** Each job is enqueued in the transaction that completes the one
 before it, so a crash neither skips nor repeats a link, and a failed job stops
-the chain:
+the chain. A link that `unique` or `unique_key` drops as a repeat takes the rest
+of its chain with it:
 
 ```python
 fetch.enqueue_with(args=[7], then=[resize.call(7), notify.call(user_id=3)])
