@@ -14,8 +14,9 @@ from typing import Any
 from django.db import connections
 from django.db.backends.base.base import BaseDatabaseWrapper
 
+from .conf import check_priority
 from .envelope import Envelope
-from .models import ClaimPause, OutboxMessage
+from .models import ClaimPause, Kind, OutboxMessage
 
 TABLE = OutboxMessage._meta.db_table
 PAUSES = ClaimPause._meta.db_table
@@ -34,6 +35,10 @@ class Claim:
     expires_in: float | None = None
     """Seconds left, by the database clock, when the message was claimed."""
     priority: int = 0
+    lapsed: bool = False
+    """The previous claim ended with its lease running out: a crash, or a slow run."""
+    lost_run: bool = False
+    """Lapsed, and that attempt had been marked by ``mark_started``: it did run."""
 
 
 # A keyed message is claimable only while no older message with the same key
@@ -44,7 +49,7 @@ class Claim:
 # only orders the candidates: it cannot lift a message past an older one of its key.
 _CLAIM = """
 WITH claimable AS (
-    SELECT m.id
+    SELECT m.id, m.locked_until IS NOT NULL AS lapsed
     FROM {table} AS m
     WHERE m.status = 'pending'
       AND m.run_at <= now()
@@ -71,8 +76,20 @@ FROM claimable
 WHERE u.id = claimable.id
 RETURNING u.id, u.attempts, u.kind, u.destination, u.backoff, u.message_id, u.name,
           u.payload::text, u.headers::text, u.key, u.max_attempts, u.created_at, u.priority,
-          extract(epoch FROM u.expires_at - now())::float8
+          extract(epoch FROM u.expires_at - now())::float8, claimable.lapsed,
+          starts_with(u.last_error, '{started}' || (u.attempts - 1) || ' ')
 """
+
+_HEAD_OF = """
+      AND m.id = (
+            SELECT h.id FROM {table} AS h
+            WHERE h.key = %(head_of)s AND h.status IN ({blocking})
+              AND (h.expires_at IS NULL OR h.expires_at > now() OR h.locked_until >= now())
+            ORDER BY h.id LIMIT 1
+      )"""
+
+# Followed by the attempt's number and a space, in last_error.
+_STARTED = "WorkerLost: attempt "
 
 # Literal status lists, not parameters, so the planner can match the partial
 # index on (key, id) WHERE status IN ('pending', 'dead').
@@ -91,8 +108,14 @@ class ClaimFilter:
     names: tuple[str, ...] = ()
     destinations: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
+    kind: str | None = None
+    min_priority: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind is not None and self.kind not in Kind.values:
+            raise ValueError(f"kind must be one of {Kind.values}, got {self.kind!r}.")
+        if self.min_priority is not None:
+            check_priority(self.min_priority)
         for pattern in (*self.names, *self.exclude):
             if not pattern or "[" in pattern:
                 raise ValueError(
@@ -120,6 +143,12 @@ class ClaimFilter:
         if self.exclude:
             conditions.append("NOT (m.name LIKE ANY(%(exclude)s))")
             params["exclude"] = [_like(n) for n in self.exclude]
+        if self.kind is not None:
+            conditions.append("m.kind = %(kind)s")
+            params["kind"] = self.kind
+        if self.min_priority is not None:
+            conditions.append("m.priority >= %(min_priority)s")
+            params["min_priority"] = self.min_priority
         return "".join(f"\n      AND {c}" for c in conditions), params
 
 
@@ -141,6 +170,8 @@ def claim(
     only: ClaimFilter = NO_FILTER,
     name: str | None = None,
     skip: list[str] | None = None,
+    skip_destinations: list[str] | None = None,
+    head_of: str | None = None,
 ) -> list[Claim]:
     """Lease up to ``limit`` due messages to ``worker``: highest priority, then oldest.
 
@@ -148,6 +179,9 @@ def claim(
     waiting on, or double-claiming, each other's rows. The attempt counter goes
     up at claim time, not on failure, so a message that kills its worker every
     time still runs out of attempts instead of looping forever.
+
+    ``head_of`` limits the claim to the oldest unfinished message of that key,
+    found by its index rather than by walking the backlog.
     """
     filters, params = only.sql()
     if name is not None:
@@ -156,8 +190,16 @@ def claim(
     if skip:
         filters += "\n      AND m.name <> ALL(%(skip)s)"
         params["skip"] = skip
+    if skip_destinations:
+        filters += "\n      AND m.destination <> ALL(%(skip_destinations)s)"
+        params["skip_destinations"] = skip_destinations
     blocking = _BLOCK_ON_DEAD if block_on_dead else _SKIP_DEAD
-    sql = _CLAIM.format(table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters)
+    if head_of is not None:
+        filters += _HEAD_OF.format(table=TABLE, blocking=blocking)
+        params["head_of"] = head_of
+    sql = _CLAIM.format(
+        table=TABLE, pauses=PAUSES, blocking=blocking, filters=filters, started=_STARTED
+    )
     params.update(limit=limit, lease=lease_seconds, worker=worker)
     with connections[alias].cursor() as cursor:
         cursor.execute(sql, params)
@@ -175,6 +217,8 @@ def claim(
             backoff=row[4],
             expires_in=row[13],
             priority=row[12],
+            lapsed=row[14],
+            lost_run=row[14] and row[15],
             envelope=Envelope(
                 message_id=row[5],
                 kind=row[2],
@@ -206,7 +250,7 @@ _HOLDS_KEY = (
 )
 
 
-def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
+def _fence(claim: Claim, worker: str) -> dict[str, Any]:
     return {"id": claim.id, "attempts": claim.attempts, "worker": worker}
 
 
@@ -215,16 +259,39 @@ def _storable(text: str) -> str:
     return text.replace("\x00", "\\x00").encode(errors="backslashreplace").decode()
 
 
-def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
-    """Acknowledge a message. False means the lease was lost to another worker."""
+def mark_started(alias: str, claim: Claim, *, worker: str) -> bool:
+    """Record, before a run that follows a lapsed lease, that this attempt began.
+
+    A batch's other messages lapse with the one that killed the worker. Only
+    this mark tells them apart, so only a message that keeps killing workers
+    runs out of attempts for it.
+    """
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"UPDATE {TABLE} SET last_error = %(error)s WHERE {_FENCE}",
+            {
+                "error": f"{_STARTED}{claim.attempts} began after one that never finished",
+                **_fence(claim, worker),
+            },
+        )
+        return bool(cursor.rowcount == 1)
+
+
+def mark_delivered(alias: str, claim: Claim, *, worker: str, result: str | None = None) -> bool:
+    """Acknowledge a message. False means the lease was lost to another worker.
+
+    ``result`` is a JSON text to keep, for jobs with ``store_result``.
+    """
+    # Named only when used, so events never depend on the column.
+    keep = "" if result is None else ", result = %(result)s::jsonb"
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""
             UPDATE {TABLE}
-            SET status = 'delivered', completed_at = now(), locked_until = NULL
+            SET status = 'delivered', completed_at = now(), locked_until = NULL{keep}
             WHERE {_FENCE} AND {_HOLDS_KEY}
             """,
-            _fence(claim, worker),
+            {"result": result, **_fence(claim, worker)},
         )
         return bool(cursor.rowcount == 1)
 
@@ -315,6 +382,21 @@ def mark_dead(alias: str, claim: Claim, *, worker: str, error: str, traceback: s
                 "traceback": _storable(traceback),
                 **_fence(claim, worker),
             },
+        )
+        return bool(cursor.rowcount == 1)
+
+
+def mark_cancelled(alias: str, claim: Claim, *, worker: str, reason: str) -> bool:
+    """End a message whose own run raised ``CancelMessage``."""
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {TABLE}
+            SET status = 'cancelled', completed_at = now(), locked_until = NULL,
+                locked_by = '', cancelled_by = 'handler', cancel_reason = %(reason)s
+            WHERE {_FENCE}
+            """,
+            {"reason": _storable(reason), **_fence(claim, worker)},
         )
         return bool(cursor.rowcount == 1)
 

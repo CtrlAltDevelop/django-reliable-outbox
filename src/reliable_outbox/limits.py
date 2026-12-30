@@ -41,6 +41,7 @@ def claim_batch(
     shift = turn % len(names)
     order: list[str | None] = [*names[shift:], *names[:shift]]
     order.insert(0 if turn % 2 else len(order), None)
+    waiting = _waiting(alias, names)
     batch: list[Claim] = []
     for name in order:
         room = limit - len(batch)
@@ -48,21 +49,24 @@ def claim_batch(
             break
         if name is None:
             batch += queries.claim(alias, limit=room, only=only, skip=names, **options)
-        elif _waiting(alias, name):
+        elif name in waiting:
             batch += _claim_limited(alias, name, limits[name], limit=room, only=only, **options)
     batch.sort(key=lambda claim: (-claim.priority, claim.id))
     return batch
 
 
-def _waiting(alias: str, name: str) -> bool:
-    """A cheap look before taking the name's lock."""
+def _waiting(alias: str, names: list[str]) -> set[str]:
+    """The names with something due: a cheap look before taking any name's lock."""
     with connections[alias].cursor() as cursor:
         cursor.execute(
-            f"SELECT EXISTS (SELECT 1 FROM {_OUTBOX} WHERE status = 'pending' AND name = %s "
-            "AND run_at <= now() AND (locked_until IS NULL OR locked_until < now()))",
-            [name],
+            # LATERAL with LIMIT keeps it to one index probe per name.
+            f"SELECT n FROM unnest(%s::text[]) AS n CROSS JOIN LATERAL ("
+            f"SELECT 1 FROM {_OUTBOX} WHERE status = 'pending' AND name = n "
+            "AND run_at <= now() AND (locked_until IS NULL OR locked_until < now()) "
+            "LIMIT 1) AS due",
+            [names],
         )
-        return bool(cursor.fetchone()[0])
+        return {name for (name,) in cursor.fetchall()}
 
 
 def _claim_limited(

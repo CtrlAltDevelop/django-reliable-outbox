@@ -23,6 +23,9 @@ What it measures:
 
 Raw results, with the machine details, are written to `bench/results/`.
 
+`bench/micro.py` times single code paths inline (a hot key, an external
+destination, bulk unique jobs, `LIMITS`), to compare two versions of the code.
+
 ## Measured
 
 On a 2017 laptop: Intel Core i7-7700HQ (4 cores / 8 threads, 2.8 GHz), 32 GB

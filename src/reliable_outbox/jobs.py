@@ -9,16 +9,24 @@ never committed.
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
+import math
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, overload
 
-from asgiref.sync import iscoroutinefunction
+from asgiref.sync import iscoroutinefunction, sync_to_async
+from django.core.serializers.json import DjangoJSONEncoder
 
 from .awaiting import resolve
 from .conf import BACKOFF_STRATEGIES, Backoff, OnConflict, check_priority
+from .envelope import Envelope
 from .exceptions import JobTimeout, PermanentError, RetryLater
+
+# Holds the jobs still to come of a chain (``then=``).
+CHAIN_HEADER = "outbox_then"
 
 
 class UnknownJob(LookupError):
@@ -42,9 +50,20 @@ class Job[**P, R]:
         retry_on: tuple[type[BaseException], ...] = (),
         dont_retry_on: tuple[type[BaseException], ...] = (),
         priority: int = 0,
+        expires_in: timedelta | None = None,
+        unique: bool = False,
+        retry_delays: Sequence[float] = (),
+        store_result: bool = False,
     ) -> None:
-        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-            raise ValueError(f"retries must be a non-negative integer, got {retries!r}.")
+        _check_retries(retries)
+        if expires_in is not None and not (
+            isinstance(expires_in, timedelta) and expires_in > timedelta()
+        ):
+            raise ValueError(f"expires_in must be a positive timedelta, got {expires_in!r}.")
+        if not all(
+            isinstance(d, int | float) and math.isfinite(d) and d >= 0 for d in retry_delays
+        ):
+            raise ValueError(f"retry_delays must be seconds, got {retry_delays!r}.")
         if backoff not in BACKOFF_STRATEGIES:
             raise ValueError(f"backoff must be one of {BACKOFF_STRATEGIES}, got {backoff!r}.")
         if timeout is not None and (
@@ -59,6 +78,10 @@ class Job[**P, R]:
         self.retry_on = _exception_types("retry_on", retry_on)
         self.dont_retry_on = _exception_types("dont_retry_on", dont_retry_on)
         self.priority = check_priority(priority)
+        self.expires_in = expires_in
+        self.unique = unique
+        self.retry_delays = tuple(retry_delays)
+        self.store_result = store_result
         functools.update_wrapper(self, fn)
 
     @property
@@ -105,6 +128,9 @@ class Job[**P, R]:
         unique_key: str | None = None,
         on_conflict: OnConflict = "skip",
         expires_at: datetime | None = None,
+        headers: Mapping[str, Any] | None = None,
+        retries: int | None = None,
+        then: Sequence[Mapping[str, Any]] = (),
         using: str | None = None,
     ) -> uuid.UUID:
         """``enqueue`` with scheduling and ordering options that can't share its signature.
@@ -113,6 +139,11 @@ class Job[**P, R]:
         call while one is pending (or running) returns the existing message id
         and does nothing; with ``on_conflict="replace"`` it instead swaps in the
         new arguments and schedule, unless the first is already running.
+
+        ``retries`` overrides the job's own for this message, and ``headers``
+        travel with it (see ``current_message()``). ``then`` lists jobs to run
+        after this one, each enqueued in the transaction that completes the one
+        before: ``then=[resize.call(7), notify.call(7)]``.
         """
         from .publishing import write_message  # noqa: PLC0415
 
@@ -126,8 +157,23 @@ class Job[**P, R]:
             unique_key=unique_key,
             on_conflict=on_conflict,
             expires_at=expires_at,
+            headers=headers,
+            retries=retries,
+            then=then,
         )
         return write_message(**message, using=using)
+
+    async def aenqueue(self, *args: P.args, **kwargs: P.kwargs) -> uuid.UUID:
+        """``enqueue`` from async code. Commits on its own, like ``apublish``."""
+        return await self.aenqueue_with(args=args, kwargs=kwargs)
+
+    async def aenqueue_with(self, **options: Any) -> uuid.UUID:
+        message_id: uuid.UUID = await sync_to_async(self.enqueue_with)(**options)
+        return message_id
+
+    def call(self, *args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
+        """This call as an item for ``then=``."""
+        return {"job": self.name, "args": list(args), "kwargs": dict(kwargs)}
 
     def enqueue_many(
         self, calls: Iterable[Mapping[str, Any]], *, using: str | None = None
@@ -155,24 +201,36 @@ class Job[**P, R]:
         unique_key: str | None = None,
         on_conflict: OnConflict = "skip",
         expires_at: datetime | None = None,
+        headers: Mapping[str, Any] | None = None,
+        retries: int | None = None,
+        then: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         from .models import Kind  # noqa: PLC0415 - models load after app registry
 
+        payload = {"args": list(args), "kwargs": dict(kwargs or {})}
+        if unique_key is None and self.unique:
+            unique_key = _digest(payload)
+        headers = dict(headers or {})
+        if CHAIN_HEADER in headers:
+            raise ValueError(f"The {CHAIN_HEADER!r} header is reserved; use then=.")
+        if then:
+            headers[CHAIN_HEADER] = [_link(call) for call in then]
         return {
             "kind": Kind.JOB,
             "name": self.name,
-            "payload": {"args": list(args), "kwargs": dict(kwargs or {})},
+            "payload": payload,
             "key": key,
             "destination": "",
-            "headers": None,
+            "headers": headers,
             "run_at": run_at,
             "delay": delay,
-            "max_attempts": self.max_attempts,
+            "max_attempts": self.max_attempts if retries is None else _check_retries(retries) + 1,
             "backoff": self.backoff,
             "priority": self.priority if priority is None else priority,
             "unique_key": unique_key,
             "on_conflict": on_conflict,
             "expires_at": expires_at,
+            "expires_in": self.expires_in,
         }
 
     def run(self, payload: Mapping[str, Any]) -> Any:
@@ -183,6 +241,39 @@ class Job[**P, R]:
         """
         result = self.fn(*payload.get("args", ()), **payload.get("kwargs", {}))
         return resolve(result, timeout=self.timeout, label=f"Job {self.name}")
+
+
+def _check_retries(retries: int) -> int:
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError(f"retries must be a non-negative integer, got {retries!r}.")
+    return retries
+
+
+def _digest(payload: Mapping[str, Any]) -> str:
+    """The same for equal arguments, however long they are."""
+    text = json.dumps(payload, cls=DjangoJSONEncoder, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _link(call: Mapping[str, Any]) -> dict[str, Any]:
+    """Check one item of ``then`` now, while the caller can still see the error."""
+    if not isinstance(call, Mapping) or set(call) != {"job", "args", "kwargs"}:
+        raise ValueError(f"then= takes items made by Job.call(), got {call!r}.")
+    get_job(call["job"])
+    return dict(call)
+
+
+def enqueue_next(envelope: Envelope, alias: str) -> None:
+    """Write the next job of a chain, in the transaction that completes this one."""
+    from .publishing import write_message  # noqa: PLC0415
+
+    chain = envelope.headers.get(CHAIN_HEADER)
+    if not chain:
+        return
+    following, *rest = chain
+    entry = get_job(following["job"])
+    message = entry._message(args=following["args"], kwargs=following["kwargs"], then=rest)
+    write_message(**message, using=alias)
 
 
 def _exception_types(
@@ -224,6 +315,10 @@ def job[**P, R](
     retry_on: tuple[type[BaseException], ...] = (),
     dont_retry_on: tuple[type[BaseException], ...] = (),
     priority: int = 0,
+    expires_in: timedelta | None = None,
+    unique: bool = False,
+    retry_delays: Sequence[float] = (),
+    store_result: bool = False,
 ) -> Callable[[Callable[P, R]], Job[P, R]]: ...
 
 
@@ -238,6 +333,10 @@ def job[**P, R](
     retry_on: tuple[type[BaseException], ...] = (),
     dont_retry_on: tuple[type[BaseException], ...] = (),
     priority: int = 0,
+    expires_in: timedelta | None = None,
+    unique: bool = False,
+    retry_delays: Sequence[float] = (),
+    store_result: bool = False,
 ) -> Job[P, R] | Callable[[Callable[P, R]], Job[P, R]]:
     """Register a function as a background job.
 
@@ -251,6 +350,12 @@ def job[**P, R](
     listed exceptions and ``dont_retry_on`` dead-letters on them at once, like
     ``PermanentError``. ``priority`` (higher runs first) is the default for
     this job's messages.
+
+    ``retry_delays`` replaces ``backoff`` with a wait in seconds per retry; the
+    last one repeats. ``expires_in`` cancels a message not run that long after
+    it was due. ``unique=True`` allows one pending message per distinct set of
+    arguments. ``store_result=True`` keeps the return value, which must be
+    JSON-able, for ``operations.outcome()``.
     """
 
     def decorate(func: Callable[P, R]) -> Job[P, R]:
@@ -265,6 +370,10 @@ def job[**P, R](
                 retry_on=retry_on,
                 dont_retry_on=dont_retry_on,
                 priority=priority,
+                expires_in=expires_in,
+                unique=unique,
+                retry_delays=retry_delays,
+                store_result=store_result,
             )
         )
 

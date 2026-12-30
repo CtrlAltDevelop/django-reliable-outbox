@@ -11,6 +11,7 @@ reads the rows themselves, so a rolled-back ``atomic()`` block captures nothing.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -22,7 +23,9 @@ from django.utils.module_loading import import_string
 from .conf import get_settings
 from .destinations import get_destination
 from .destinations.local import LocalHandlers
-from .envelope import Envelope
+from .envelope import Envelope, running
+from .exceptions import CancelMessage
+from .execution import execute
 from .jobs import get_job
 from .models import Kind, OutboxMessage, Status
 
@@ -67,10 +70,19 @@ class CapturedMessages:
             if len(ran) >= limit:
                 raise RuntimeError(f"Ran {limit} messages (the limit) and more keep arriving.")
             before = self._last_id()
-            with transaction.atomic(using=self._alias):
-                _deliver(message)
-                OutboxMessage.objects.using(self._alias).filter(pk=message.pk).update(
-                    status=Status.DELIVERED, attempts=1, completed_at=Now()
+            row = OutboxMessage.objects.using(self._alias).filter(pk=message.pk)
+            try:
+                with transaction.atomic(using=self._alias):
+                    result = _deliver(message, self._alias)
+                    row.update(status=Status.DELIVERED, attempts=1, completed_at=Now())
+                    if result is not None:
+                        row.update(result=json.loads(result))
+            except CancelMessage as exc:
+                row.update(
+                    status=Status.CANCELLED,
+                    completed_at=Now(),
+                    cancelled_by="handler",
+                    cancel_reason=exc.reason,
                 )
             if self._ids is not None:
                 self._ids += self._since(before)
@@ -101,10 +113,7 @@ def _runs_here(message: OutboxMessage) -> bool:
     return isinstance(backend, type) and issubclass(backend, LocalHandlers)
 
 
-def _deliver(message: OutboxMessage) -> None:
-    if message.kind == Kind.JOB:
-        get_job(message.name).run(message.payload)
-        return
+def _deliver(message: OutboxMessage, alias: str) -> str | None:
     envelope = Envelope(
         message_id=message.message_id,
         kind=message.kind,
@@ -116,7 +125,14 @@ def _deliver(message: OutboxMessage) -> None:
         max_attempts=message.max_attempts,
         created_at=message.created_at,
     )
-    get_destination(message.destination).deliver(envelope)
+
+    def dispatch(envelope: Envelope) -> object:
+        if envelope.kind == Kind.JOB:
+            return get_job(envelope.name).run(envelope.payload)
+        return get_destination(message.destination).deliver(envelope)  # type: ignore[func-returns-value]
+
+    with running(envelope):
+        return execute(envelope, dispatch, alias)
 
 
 @contextmanager

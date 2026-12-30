@@ -128,9 +128,10 @@ def test_expires_at_must_be_aware() -> None:
 def test_an_expired_run_that_outlived_its_lease_only_commits_if_nothing_could_pass_it(
     key: str | None,
 ) -> None:
-    publish("test.record", {"seq": 1, "sleep": 1.0}, key=key, expires_at=in_seconds(0.5))
+    # Wide margins: on a busy machine the run itself may start half a second late.
+    publish("test.record", {"seq": 1, "sleep": 2.5}, key=key, expires_at=in_seconds(2))
 
-    Worker(lease_seconds=0.6).run_once()
+    Worker(lease_seconds=2).run_once()
 
     # Keyed: the next of its key was free to start, so this late write must not land.
     assert handled() == ([] if key else [1])

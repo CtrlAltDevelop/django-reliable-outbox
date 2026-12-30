@@ -41,7 +41,11 @@ Further details:
   shorter than it is.
 - **Attempts are counted at claim time**, not on failure. A message that
   crashes its worker every time still runs out of attempts and is
-  dead-lettered, instead of looping forever.
+  dead-lettered, instead of looping forever. The rest of its batch lapses with
+  it without having run, so a message whose lease lapsed is marked
+  (`last_error = 'WorkerLost: attempt N began ...'`) before its next run, and
+  only a marked one is dead-lettered this way. The mark costs a commit, paid
+  only after a lapse; a killer may therefore run once more than `max_attempts`.
 - **Don't start what can't finish.** A worker holding a batch checks, before
   each message, that more than half the lease is left. If not, it releases the
   rest of the batch (refunding their attempt) rather than run on a lease that

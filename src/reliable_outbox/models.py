@@ -78,6 +78,12 @@ class OutboxMessage(models.Model):
     # a not-yet-upgraded app server can still insert during a rolling deploy.
     cancelled_by = models.CharField(max_length=150, blank=True, default="", db_default="")
     cancel_reason = models.TextField(blank=True, default="", db_default="")
+    result = models.JSONField(
+        encoder=DjangoJSONEncoder,
+        null=True,
+        blank=True,
+        help_text="What a job with store_result=True returned.",
+    )
 
     class Meta:
         verbose_name = "outbox message"

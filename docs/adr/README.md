@@ -14,3 +14,4 @@ Short records of the decisions that shape the guarantees, and what each one cost
 | [0008](0008-cancel-keeps-the-row.md) | Cancelling marks the row instead of deleting it, and skips leased messages |
 | [0009](0009-message-expiry.md) | Expired messages are never claimed and hold nothing back |
 | [0010](0010-coordinating-schedules-and-limits.md) | Schedules and limits are coordinated by one locked row per name |
+| [0011](0011-following-a-key.md) | An acknowledgement may claim the next message of its key |

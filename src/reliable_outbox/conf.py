@@ -12,9 +12,11 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Literal, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings as django_settings
 from django.core.exceptions import ImproperlyConfigured
@@ -52,11 +54,21 @@ LOCAL_DESTINATION = "reliable_outbox.destinations.local.LocalHandlers"
 
 
 @dataclass(frozen=True, slots=True)
+class BreakerConfig:
+    """``BREAKER`` of a destination: pause it for ``reset`` seconds after
+    ``failures`` failed deliveries in a row."""
+
+    failures: int
+    reset: float
+
+
+@dataclass(frozen=True, slots=True)
 class DestinationConfig:
     """One entry of ``DESTINATIONS``: a dotted class path and its keyword options."""
 
     backend: str
     options: Mapping[str, Any] = field(default_factory=dict)
+    breaker: BreakerConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +83,7 @@ class ScheduleConfig:
     args: tuple[Any, ...] = ()
     kwargs: Mapping[str, Any] = field(default_factory=dict)
     payload: Any = None
+    overlap: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +143,23 @@ class OutboxSettings:
     LIMITS: Mapping[str, LimitConfig] = field(default_factory=dict)
     """Job or event name → ``{"rate": "10/m", "concurrency": 2}``."""
 
+    MAX_PAYLOAD_BYTES: int | None = None
+    """Refuse larger payloads, measured as the JSON that would be stored."""
+
+    CORRELATION: bool = False
+    """Add ``correlation_id`` and ``causation_id`` headers: what a run sends
+    carries the id of the chain's first message and of the one being run."""
+
+    DEAD_LETTER_EVENT: str | None = None
+    """Publish an event of this type, atomically, when a message is dead-lettered."""
+
+    MIDDLEWARE: tuple[str, ...] = ()
+    """Dotted paths of factories wrapped around every run, outermost first."""
+
+    CLEANUP_INTERVAL: float | None = None
+    """Let workers delete delivered rows past ``RETENTION_HOURS`` this often, in
+    seconds. None leaves it to ``outbox_cleanup``."""
+
     RETENTION_HOURS: float = 24.0 * 7
     AUTODISCOVER: tuple[str, ...] = ("jobs", "outbox_handlers")
 
@@ -140,6 +170,7 @@ def _positive(name: str, value: object, *, integer: bool = False) -> None:
         or not isinstance(value, int | float)
         or (integer and not isinstance(value, int))
         or value <= 0
+        or not math.isfinite(value)
     ):
         noun = "a positive integer" if integer else "a positive number"
         raise ImproperlyConfigured(f"{SETTING_NAME}[{name!r}] must be {noun}, got {value!r}.")
@@ -164,10 +195,25 @@ def _destinations(raw: object) -> Mapping[str, DestinationConfig]:
             raise ImproperlyConfigured(
                 f"{SETTING_NAME}['DESTINATIONS'][{name!r}]['OPTIONS'] must be a mapping."
             )
-        parsed[str(name)] = DestinationConfig(entry["BACKEND"], MappingProxyType(dict(options)))
+        parsed[str(name)] = DestinationConfig(
+            entry["BACKEND"],
+            MappingProxyType(dict(options)),
+            _breaker(str(name), entry.get("BREAKER")),
+        )
     if "default" not in parsed:
         raise ImproperlyConfigured(f"{SETTING_NAME}['DESTINATIONS'] must define 'default'.")
     return MappingProxyType(parsed)
+
+
+def _breaker(name: str, raw: object) -> BreakerConfig | None:
+    if raw is None:
+        return None
+    where = f"DESTINATIONS'][{name!r}]['BREAKER"
+    if not isinstance(raw, Mapping) or set(raw) != {"failures", "reset"}:
+        raise ImproperlyConfigured(f"{SETTING_NAME}['{where}'] needs 'failures' and 'reset'.")
+    _positive(where, raw["failures"], integer=True)
+    _positive(where, raw["reset"])
+    return BreakerConfig(raw["failures"], float(raw["reset"]))
 
 
 def _routes(
@@ -230,8 +276,14 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
     args, kwargs = entry.get("args", ()), entry.get("kwargs", {})
     if not isinstance(args, list | tuple) or not isinstance(kwargs, Mapping):
         raise ImproperlyConfigured(f"{where}: 'args' is a list and 'kwargs' a mapping.")
+    overlap = entry.get("overlap", True)
+    if not isinstance(overlap, bool):
+        raise ImproperlyConfigured(f"{where}['overlap'] must be a bool, got {overlap!r}.")
+    zone = _timezone(where, entry.get("timezone"))
     parsed = None
     if cron is None:
+        if zone is not None:
+            raise ImproperlyConfigured(f"{where}['timezone'] only goes with 'cron'.")
         if (
             isinstance(every, bool)
             or not isinstance(every, int | float)
@@ -241,10 +293,12 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
             raise ImproperlyConfigured(f"{where}['every'] must be at least 1 (seconds).")
     else:
         try:
-            parsed = Cron.parse(str(cron))
+            parsed = Cron.parse(str(cron), tz=zone or UTC)
         except ValueError as exc:
             raise ImproperlyConfigured(f"{where}['cron']: {exc}") from exc
     spec = f"every={float(every)}" if every is not None else f"cron={cron}"
+    if zone is not None:  # only then, or every existing schedule would look changed
+        spec += f" tz={zone.key}"
     return ScheduleConfig(
         spec=spec[:200],
         every=None if every is None else float(every),
@@ -254,7 +308,17 @@ def _schedule(name: str, entry: Mapping[str, Any]) -> ScheduleConfig:
         args=tuple(args),
         kwargs=dict(kwargs),
         payload=entry.get("payload", {}),
+        overlap=overlap,
     )
+
+
+def _timezone(where: str, name: object) -> ZoneInfo | None:
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(str(name))
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ImproperlyConfigured(f"{where}['timezone'] {name!r} is not a time zone.") from exc
 
 
 def _limit(name: str, entry: Mapping[str, Any]) -> LimitConfig:
@@ -274,8 +338,8 @@ def _limit(name: str, entry: Mapping[str, Any]) -> LimitConfig:
 
 def _validate_scalars(values: dict[str, Any]) -> None:
     """Check the plain numeric, boolean and choice settings in place."""
-    for name in ("BATCH_SIZE", "MAX_ATTEMPTS"):
-        if name in values:
+    for name in ("BATCH_SIZE", "MAX_ATTEMPTS", "MAX_PAYLOAD_BYTES"):
+        if name in values and (name != "MAX_PAYLOAD_BYTES" or values[name] is not None):
             _positive(name, values[name], integer=True)
     for name in (
         "LEASE_SECONDS",
@@ -283,11 +347,18 @@ def _validate_scalars(values: dict[str, Any]) -> None:
         "BACKOFF_BASE_SECONDS",
         "BACKOFF_MAX_SECONDS",
         "RETENTION_HOURS",
+        "CLEANUP_INTERVAL",
     ):
-        if name in values:
+        if name in values and (name != "CLEANUP_INTERVAL" or values[name] is not None):
             _positive(name, values[name])
             values[name] = float(values[name])
-    for name in ("REQUIRE_TRANSACTION", "BLOCK_KEY_ON_DEAD_LETTER", "NOTIFY", "TRACING"):
+    for name in (
+        "REQUIRE_TRANSACTION",
+        "BLOCK_KEY_ON_DEAD_LETTER",
+        "NOTIFY",
+        "TRACING",
+        "CORRELATION",
+    ):
         if name in values:
             _flag(name, values[name])
     if values.get("TRACING"):
@@ -297,6 +368,12 @@ def _validate_scalars(values: dict[str, Any]) -> None:
             raise ImproperlyConfigured(
                 f"{SETTING_NAME}['TRACING'] needs django-reliable-outbox[opentelemetry]."
             ) from exc
+
+    event = values.get("DEAD_LETTER_EVENT")
+    if event is not None and (not isinstance(event, str) or not 0 < len(event) <= 255):
+        raise ImproperlyConfigured(
+            f"{SETTING_NAME}['DEAD_LETTER_EVENT'] must be an event type or None, got {event!r}."
+        )
 
     if "BACKOFF" in values and values["BACKOFF"] not in BACKOFF_STRATEGIES:
         raise ImproperlyConfigured(
@@ -321,6 +398,12 @@ def load(raw: Mapping[str, Any] | None) -> OutboxSettings:
     if "AUTODISCOVER" in values:
         values["AUTODISCOVER"] = tuple(str(module) for module in values["AUTODISCOVER"])
 
+    if "MIDDLEWARE" in values:
+        paths = values["MIDDLEWARE"]
+        if not isinstance(paths, list | tuple) or not all(isinstance(p, str) for p in paths):
+            raise ImproperlyConfigured(f"{SETTING_NAME}['MIDDLEWARE'] is a list of dotted paths.")
+        values["MIDDLEWARE"] = tuple(paths)
+
     if "DESTINATIONS" in values:
         values["DESTINATIONS"] = _destinations(values["DESTINATIONS"])
     if "ROUTES" in values:
@@ -329,6 +412,7 @@ def load(raw: Mapping[str, Any] | None) -> OutboxSettings:
 
     if "SCHEDULES" in values:
         keys = {"job", "event", "every", "cron", "args", "kwargs", "payload"}
+        keys |= {"timezone", "overlap"}
         values["SCHEDULES"] = MappingProxyType(
             {n: _schedule(n, e) for n, e in _entries("SCHEDULES", values["SCHEDULES"], keys)}
         )

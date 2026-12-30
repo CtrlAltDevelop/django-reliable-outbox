@@ -81,3 +81,25 @@ def test_command_passes_repeatable_filters() -> None:
     assert delivered() == {"audit.a", "audit.b"}
     with pytest.raises(CommandError, match="destination"):
         call_command("outbox_worker", "--burst", "--destination", "nowhere")
+
+
+def test_a_worker_can_take_only_jobs_or_only_events() -> None:
+    publish("test.record", {})
+    noted.enqueue(1)
+    call_command("outbox_worker", "--burst", "--kind=job")
+    assert OutboxMessage.objects.get(status="delivered").kind == "job"
+    call_command("outbox_worker", "--burst", "--kind=event")
+    assert OutboxMessage.objects.filter(status="delivered").count() == 2
+
+
+def test_a_worker_can_be_kept_for_urgent_messages() -> None:
+    publish("test.record", {"seq": 1})
+    publish("test.record", {"seq": 2}, priority=10)
+    call_command("outbox_worker", "--burst", "--min-priority=10")
+    assert OutboxMessage.objects.get(status="delivered").priority == 10
+
+
+@pytest.mark.parametrize("option", ["--kind=task", "--min-priority=99999"])
+def test_kind_and_min_priority_are_checked(option: str) -> None:
+    with pytest.raises(CommandError):
+        call_command("outbox_worker", "--burst", option)

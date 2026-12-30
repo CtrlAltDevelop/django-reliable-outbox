@@ -6,6 +6,87 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+Run `migrate` (0012, a nullable column, no table rewrite) before upgrading web
+and worker processes. Upgrade every worker before you use the new job chains:
+a 0.4 worker runs the first job and drops the rest. To go back to 0.4, let
+unfinished chains drain, then just install it (the extra column is harmless), or
+reverse to migration 0011 afterwards, which deletes the stored results.
+
+### Added
+
+- `current_message()`: the id, attempt and headers of the message being run,
+  for jobs too.
+- `@job(store_result=True)` and `operations.outcome(message_id, wait=...)`.
+- Job chains: `enqueue_with(then=[other.call(...)])`.
+- `@job(retry_delays=...)`, `@job(expires_in=...)` and `@job(unique=True)`.
+- `enqueue_with(retries=..., headers=...)` for a single message.
+- `CancelMessage`: a handler or job ends its own message as cancelled.
+- `@handler(..., timeout=...)`.
+- `apublish()`, `Job.aenqueue()` and `Job.aenqueue_with()` for async code.
+- `payload_validator()` and `MAX_PAYLOAD_BYTES` refuse bad events at `publish`.
+- `CORRELATION`: `correlation_id` and `causation_id` headers.
+- `publish_model_events()`: events for a model's saves and deletes.
+- `operations.cancel_unique()` withdraws a pending unique or debounced message.
+- `DEAD_LETTER_EVENT`: publish an event when a message is dead-lettered.
+- `MIDDLEWARE`: code wrapped around every run.
+- `logs.MessageContextFilter` puts the running message on every log record.
+- `BREAKER` on a destination: stop claiming its events for a while after
+  repeated failures.
+- `FallbackDestination`: try several destinations in turn.
+- Webhooks: `signature="standard"` signs as Standard Webhooks specifies.
+- Webhooks and Kafka: `cloudevents_source` sends CloudEvents 1.0.
+- `receivers.webhook_receiver`: a view that verifies, deduplicates and answers.
+- `outbox_worker --kind` and `--min-priority`.
+- `outbox_worker --metrics-port` serves Prometheus metrics from the worker.
+- `metrics.statsd`: a StatsD exporter.
+- `views.HealthView`: an HTTP health check.
+- `CLEANUP_INTERVAL`: workers delete old delivered rows themselves.
+- `outbox_cleanup --archive FILE` appends rows to a JSON Lines file first.
+- `outbox_reschedule`, `outbox_prioritize` and `outbox_redirect` change waiting
+  messages, as do `operations.reschedule()`, `set_priority()` and `redirect()`.
+- `outbox_list` and `outbox_show` to look at messages from the shell.
+- `outbox_send` publishes an event or enqueues a job from the shell.
+- `outbox_stats --by-name` and `operations.stats_by_name()`.
+- The admin can pause and resume names and destinations.
+- `SCHEDULES`: `"timezone"` for cron entries, and `"overlap": False`.
+- Cron names (`mon-fri`, `jan`) and macros (`@daily`).
+- `outbox_schedules` lists schedules and runs one now with `--run`.
+
+### Changed
+
+Measured with the new `bench/micro.py`, 0.4.1 and this version by turns on one
+machine.
+
+- A backlog on one `key` drains about 3 times faster: an acknowledgement also
+  claims the next message of its key when the batch has room (ADR 0011).
+- Webhook, Kafka and Redis deliveries take about a quarter less time in the worker:
+  they are acknowledged in one statement instead of a transaction. A custom
+  destination that writes nothing to the database can opt in with
+  `transactional = False`.
+- `enqueue_many` and `publish_many` with `unique_key`: 10 queries instead of
+  6,000 for 2,000 jobs, 1.9 s to 0.1 s.
+- Claiming with many names in `LIMITS` asks for all of them in one query: 5
+  times faster with 20 idle names.
+
+### Fixed
+
+- A message that kills its worker on every run (out of memory, `os._exit`) is
+  now dead-lettered once its attempts are used up. It used to be claimed again
+  forever. Messages that merely shared a batch with it still get their runs.
+- `sys.exit()` in a handler or job fails that message instead of stopping the
+  worker, and so does an exception whose text cannot be produced.
+- `outbox_worker --concurrency N` stops with an error when one of its threads
+  crashes, instead of carrying on with fewer.
+- An `on_commit` hook that raises after a delivery is logged as such; the
+  delivery is counted and no lost lease is reported.
+- A message committed just before a new worker starts listening no longer waits
+  a whole `POLL_INTERVAL`.
+- `verify_signature` returns False for an absurdly large timestamp instead of
+  raising `OverflowError`.
+- Infinite and NaN values are rejected in numeric settings and worker options.
+
 ## [0.4.1] - 2026-12-27
 
 - Search engines: canonical URL on the published web page.
@@ -196,7 +277,10 @@ Run `migrate` (0010 and 0011) before upgrading workers.
   `message_dead_lettered` signals for metrics.
 - Typed, validated settings under `RELIABLE_OUTBOX`; `py.typed`.
 
-[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/CtrlAltDevelop/django-reliable-outbox/compare/v0.2.1...v0.2.2

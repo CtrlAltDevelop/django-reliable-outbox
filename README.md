@@ -162,7 +162,8 @@ charge.enqueue_many([{"args": [i], "unique_key": str(i)} for i in invoice_ids])
 
 Items take the same arguments as `publish` and `enqueue_with` (except `using`).
 Ids are returned in order, and that is the per-key order. `unique_key` behaves
-as for one call after another; each such item costs its own round trips, and two
+as for one call after another (items with `on_conflict="replace"` cost their own
+round trips), and two
 transactions bulk-enqueueing the same unique keys in opposite order can
 deadlock (PostgreSQL aborts one).
 
@@ -170,6 +171,40 @@ deadlock (PostgreSQL aborts one).
 add `on_conflict="replace", delay=...` to debounce. To send one event to several
 destinations, each retried on its own, use
 `publish_fanout(event_type, payload, destinations=["default", "audit"])`.
+
+**Checks before the write.** Register a function per event type or pattern;
+whatever it raises reaches the caller and nothing is written. A schema
+library's entry point fits as it is:
+
+```python
+from reliable_outbox import payload_validator
+
+payload_validator("order.created")(OrderCreated.model_validate)
+```
+
+`MAX_PAYLOAD_BYTES` refuses larger payloads with `PayloadTooLarge`.
+
+**Tracing a chain of messages.** With `CORRELATION = True`, every message gets a
+`correlation_id` header (the first message's id, or the one you pass in
+`headers`), and one sent by a handler or job also gets its `causation_id`.
+
+**From model changes.** To publish on every save and delete of a model:
+
+```python
+from reliable_outbox.model_events import publish_model_events
+
+publish_model_events(Order, payload=lambda order: {"id": order.pk, "total": order.total})
+```
+
+in `AppConfig.ready()` sends `shop.order.created`, `.updated` and `.deleted`,
+with one `key` per row. Saving outside `atomic()` raises `NotInTransaction`
+before anything is written. Like all signals it misses `QuerySet.update` and
+`bulk_create`.
+
+**From async code**, `await apublish(...)` and `await some_job.aenqueue(...)`
+commit on their own. To publish together with other writes, put both in one
+`sync_to_async` function with `transaction.atomic()`, which is also the only way
+under `REQUIRE_TRANSACTION`.
 
 ### Jobs
 
@@ -194,12 +229,39 @@ Per-job policy goes on the decorator:
     retry_on=(ConnectionError, TimeoutError),  # retry only these; anything else is dead at once
     dont_retry_on=(KeyError,),           # dead at once, like PermanentError (wins over retry_on)
     priority=5,                          # default priority of this job's messages
+    retry_delays=(10, 60, 600),          # seconds before each retry, instead of backoff
+    expires_in=timedelta(hours=1),       # cancelled if not run this long after it was due
+    unique=True,                         # one pending message per distinct set of arguments
+    store_result=True,                   # keep the return value (JSON) on the row
 )
 def sync_customer(customer_id: int) -> None: ...
 ```
 
+`enqueue_with` also takes `retries=` and `headers=` for one message.
+
+**The message being run.** A job receives only its arguments. The rest is in
+`current_message()`: `message_id` (a stable idempotency key across retries),
+`attempt`, `headers`, `key`.
+
+**Results.** `operations.outcome(message_id, wait=5)` returns the message's
+`status`, `attempts`, `error` and `result`, polling for up to `wait` seconds
+until it is `finished`. A result lives as long as its row (`outbox_cleanup`).
+
+**Chains.** Each job is enqueued in the transaction that completes the one
+before it, so a crash neither skips nor repeats a link, and a failed job stops
+the chain. A link that `unique` or `unique_key` drops as a repeat takes the rest
+of its chain with it:
+
+```python
+fetch.enqueue_with(args=[7], then=[resize.call(7), notify.call(user_id=3)])
+```
+
+**Giving up.** Raise `CancelMessage("order was deleted")` in a handler or job when
+the work is no longer wanted: the message ends as `cancelled`, not dead.
+
 `timeout` uses `SIGALRM`, so it is enforced on a worker's main thread only:
-run timed jobs on a `--concurrency 1` worker. With `--concurrency` above 1 (or
+run timed jobs on a `--concurrency 1` worker. `@handler("order.*", timeout=30)`
+does the same for a handler. With `--concurrency` above 1 (or
 on Windows) the limit is skipped, with a warning.
 
 **Priority.** Workers claim the highest `priority` first, oldest first within
@@ -220,6 +282,7 @@ A repeat while the first is pending or running returns the existing
 schedule, unless a worker already has the first one leased, in which case that
 run goes ahead untouched and the repeat is dropped. The key is scoped to the
 job's name and frees up once the message is delivered or dead.
+`operations.cancel_unique("reindex", "product-42")` withdraws the pending one.
 
 ### Async handlers and jobs
 
@@ -278,6 +341,10 @@ python manage.py outbox_requeue --all
 ```
 
 or with the admin's *Requeue selected dead messages* action.
+
+To react in code, set `"DEAD_LETTER_EVENT": "outbox.dead"`. That event is
+published in the transaction that buries the message, with its `message_id`,
+`name`, `key`, `destination`, `attempts` and `error`.
 
 ### Cancelling
 
@@ -343,7 +410,9 @@ RELIABLE_OUTBOX = {
 
 A destination is any class with `deliver(envelope) -> None` that returns once
 the message is safely handed over and raises otherwise
-(`reliable_outbox.destinations.Destination` is the protocol). Kafka and Redis
+(`reliable_outbox.destinations.Destination` is the protocol). Set
+`transactional = False` on one that never touches the database, and the worker
+skips the transaction around it (a subclass has to say so itself). Kafka and Redis
 need the `kafka` / `redis` extras. Kafka delivery waits for the broker's ack
 for each message and uses the message key as the record key, so per-key order
 carries over into partition order.
@@ -369,6 +438,24 @@ back off (capped at `BACKOFF_MAX_SECONDS`), and pile up as pending rows. Make
 sure `MAX_ATTEMPTS` and the backoff cap together outlast the outages you
 expect, or the oldest messages will be dead-lettered and need a requeue.
 
+**Circuit breaker.** Give a destination
+`"BREAKER": {"failures": 5, "reset": 60}` and, after five failed deliveries in a
+row, a worker process stops claiming its events for 60 seconds, so waiting
+messages keep their attempts. The first failure after the pause starts another
+one. Each worker process counts for itself.
+
+**Fallback.** `reliable_outbox.destinations.fallback.FallbackDestination` with
+`"OPTIONS": {"destinations": ["kafka", "stream"]}` tries each named destination in
+turn within one attempt. One that failed late may still have taken the event, so
+consumers can see it on both.
+
+**Standard formats.** `"signature": "standard"` in a webhook's `OPTIONS` signs as
+[Standard Webhooks](https://www.standardwebhooks.com) specifies (the secret is
+then base64, `whsec_...`), and receivers can use that project's libraries or
+`destinations.standard_webhooks.verify_standard`. `"cloudevents_source": "/shop"`
+makes the webhook or Kafka destination send [CloudEvents](https://cloudevents.io)
+1.0; message headers travel only if their names are lower-case letters and digits.
+
 To rotate a webhook secret, set `"secret": [new, old]`: requests carry one
 signature per secret. Move receivers to the new secret, then drop the old one.
 `verify_signature` accepts a list too; keep the old secret last, since 0.3
@@ -392,6 +479,20 @@ with transaction.atomic():
         award_points_for(order_id)
 ```
 
+For webhooks sent by this library, a ready-made view checks the signature,
+skips duplicates and runs your function in one transaction with the inbox record:
+
+```python
+from reliable_outbox.receivers import webhook_receiver
+
+@webhook_receiver(settings.PARTNER_HOOK_SECRET, consumer="loyalty-points")
+def order_events(envelope): ...          # urlpatterns = [path("hooks/orders", order_events)]
+```
+
+It answers 204, or 401 (signature), 400 (not a message) and 422
+(`PermanentError`), which the sender does not retry. Any other exception is a
+500, which it does. Pass `signature="standard"` for Standard Webhooks signatures.
+
 `inbox.claim` refuses to run outside a transaction, where the record would
 commit before the work it guards.
 
@@ -407,9 +508,19 @@ RELIABLE_OUTBOX = {
 ```
 
 Workers enqueue each due entry once, however many run. An entry takes `job`
-with optional `args`/`kwargs`, or `event` with optional `payload`. Runs missed
+with optional `args`/`kwargs`, or `event` with optional `payload`. `cron` also
+takes names (`mon-fri`, `jan`) and `@hourly`, `@daily`, `@weekly`, `@monthly`,
+`@yearly`. `"timezone": "Europe/Berlin"` reads it in local time: a time skipped
+by the clocks runs an hour later, a repeated one runs once. `"overlap": False`
+skips a run while the previous one is still waiting, running or being retried.
+Runs missed
 while every worker was down collapse into one, and timing is only as fine as
 `POLL_INTERVAL` and the length of a batch.
+
+```bash
+python manage.py outbox_schedules                      # what is configured, last and next run
+python manage.py outbox_schedules --run nightly-report # enqueue one now as well
+```
 
 ### Pausing and limits
 
@@ -421,7 +532,8 @@ python manage.py outbox_resume --name billing.charge
 ```
 
 A paused message waits, still holding its `key` and counted as ready by
-`outbox_stats`. A batch already claimed finishes.
+`outbox_stats`. A batch already claimed finishes. In the admin, adding a *claim
+pause* pauses and deleting it resumes, each with its own permission.
 
 ```python
 RELIABLE_OUTBOX = {"LIMITS": {"billing.charge": {"rate": "100/m", "concurrency": 2}}}
@@ -469,12 +581,36 @@ Dedicated workers take a slice of the queue (each option is repeatable):
 python manage.py outbox_worker --name "reports.*"      # event types or job names; * and ?
 python manage.py outbox_worker --exclude "reports.*"   # everything else
 python manage.py outbox_worker --destination partner   # events only; jobs have no destination
+python manage.py outbox_worker --kind job              # or event
+python manage.py outbox_worker --min-priority 10       # kept free for urgent messages
 ```
 
 Make sure every message is accepted by some worker: one that none takes waits
 forever, and holds later messages of its `key` whichever worker they match.
 Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
 past the messages they skip.
+
+### Around every run
+
+`MIDDLEWARE` lists factories, shaped like Django's request middleware, wrapped
+around every handler, job and delivery:
+
+```python
+def tenant(next_run):
+    def run(envelope):
+        with use_tenant(envelope.headers["tenant"]):
+            return next_run(envelope)
+    return run
+
+RELIABLE_OUTBOX = {"MIDDLEWARE": ["shop.outbox.tenant"]}
+```
+
+It runs inside the acknowledgement's transaction. Returning without calling
+`next_run` marks the message delivered; raising fails the attempt.
+
+The logging filter `reliable_outbox.logs.MessageContextFilter` adds
+`outbox_id`, `outbox_name`, `outbox_key` and `outbox_attempt` to every log
+record, yours included (`-` outside a run).
 
 ### Tracing
 
@@ -510,14 +646,32 @@ It does not exercise retries or leases.
 ```bash
 python manage.py outbox_stats [--json]      # ready, in flight, scheduled, retrying, dead, lag
 python manage.py outbox_stats --max-lag 60 --max-dead 0   # exit 2 past a limit (health checks, cron)
+python manage.py outbox_stats --by-name     # the same per event type and job
+python manage.py outbox_list --status dead --name billing.charge
+python manage.py outbox_show 1234           # everything about one, as JSON (or by message_id)
 python manage.py outbox_cleanup             # delete delivered rows older than RETENTION_HOURS
 python manage.py outbox_cleanup --older-than 24 --dead --cancelled --inbox
+python manage.py outbox_cleanup --archive outbox.jsonl    # append the rows to a file first
 python manage.py outbox_replay --name order.created --since 2026-01-01T00:00+00:00 [--dry-run]
 ```
 
+To change what is waiting (running messages are left alone):
+
+```bash
+python manage.py outbox_reschedule --name billing.charge              # now; or --delay 600, --at ...
+python manage.py outbox_prioritize --key customer-3 --priority 10
+python manage.py outbox_redirect --from partner --to partner-v2       # dead events too
+python manage.py outbox_send order.created '{"id": 42}' --key order-42
+python manage.py outbox_send billing.charge '[7]' --job
+```
+
+The same is in `reliable_outbox.operations`: `reschedule()`, `set_priority()`,
+`redirect()`, `stats_by_name()`, `trigger_schedule()`.
+
 Delivered rows are kept for `RETENTION_HOURS` so recent traffic can be
 inspected; run `outbox_cleanup` from cron. Deletes are batched to keep locks
-and WAL bursts short. At very high volume, partition the table by
+and WAL bursts short. Or set `CLEANUP_INTERVAL` (seconds) and the workers delete
+old delivered rows themselves, a thousand at a time between batches. At very high volume, partition the table by
 `created_at` and drop old partitions instead.
 
 For metrics, install a ready-made exporter or connect to the signals yourself.
@@ -541,6 +695,22 @@ and `outbox_queued_seconds` histograms, and queue gauges `outbox_queue_ready`,
 fill in the process that runs the worker, so expose them there (for Prometheus,
 `prometheus_client.start_http_server`); the gauges are read from the database
 at scrape time, so any process serving a scrape can export them.
+
+`outbox_worker --metrics-port 9100` installs the Prometheus exporter and serves
+it from the worker, on 127.0.0.1 unless `--metrics-address` says otherwise. For
+StatsD over UDP, call `reliable_outbox.metrics.statsd.install(host, port)`, with
+`tags=True` for DogStatsD-style tags; it sends the counters and timers, not the
+queue gauges.
+
+For an HTTP health check, 200 or 503:
+
+```python
+from reliable_outbox.views import HealthView
+
+path("health/outbox", HealthView.as_view(max_lag=60, max_dead=0))
+```
+
+It says only whether the queue is healthy, unless you pass `show_details=True`.
 
 To roll your own, connect to `reliable_outbox.signals.message_delivered`
 (`envelope`, `duration`, `queued_for`), `message_failed` (`envelope`, `error`,
@@ -569,11 +739,16 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `BACKOFF_BASE_SECONDS` | `1.0` | Base of the retry delay. |
 | `BACKOFF_MAX_SECONDS` | `3600.0` | Cap on the retry delay. |
 | `BLOCK_KEY_ON_DEAD_LETTER` | `True` | Whether a dead message holds back later messages of its key. |
-| `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}}`. Must include `"default"`. |
+| `DESTINATIONS` | local handlers | Name → `{"BACKEND": "dotted.path", "OPTIONS": {...}, "BREAKER": {...}}`. Must include `"default"`. |
 | `ROUTES` | `{}` | `fnmatch` pattern → destination name; first match wins. |
 | `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
 | `SCHEDULES` | `{}` | Recurring jobs and events; see [Schedules](#schedules). |
 | `LIMITS` | `{}` | Per-name `rate` and `concurrency`; see [Pausing and limits](#pausing-and-limits). |
+| `MAX_PAYLOAD_BYTES` | `None` | Refuse larger payloads, measured as JSON. |
+| `CORRELATION` | `False` | Add `correlation_id` and `causation_id` headers. |
+| `DEAD_LETTER_EVENT` | `None` | Event type to publish when a message is dead-lettered. |
+| `MIDDLEWARE` | `()` | Dotted paths of factories wrapped around every run, outermost first. |
+| `CLEANUP_INTERVAL` | `None` | Seconds between clean-ups done by the workers; `None` leaves it to `outbox_cleanup`. |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 
@@ -626,14 +801,13 @@ better out of the box. It still needs a broker and still has the gap between
 your transaction and the enqueue.
 
 **django-q2** can use the Django ORM as its broker, which makes enqueueing
-transactional when configured that way. It is a general task queue with
-scheduling, a cluster monitor and result storage, none of which this library
-has. As far as I can tell it doesn't offer per-key ordering, fenced leases
+transactional when configured that way. It is a general task queue with a
+cluster monitor, which this library doesn't have. As far as I can tell it doesn't offer per-key ordering, fenced leases
 that roll back a superseded run, event destinations, or an inbox.
 
 **This library** is narrower on purpose: it makes "this happened, so that must
-happen" reliable, with the guarantees above. It doesn't do result backends,
-task chaining, rate limiting, cron schedules or named queues. Its
+happen" reliable, with the guarantees above. It has simple results, linear
+chains, rate limits and cron schedules, but no groups, chords or named queues. Its
 throughput is bounded by PostgreSQL commits: plenty for domain events and
 follow-up jobs, too little for a firehose. The closest relative is
 [procrastinate](https://github.com/procrastinate-org/procrastinate), a
@@ -656,6 +830,8 @@ The decisions behind the guarantees are written up as ADRs in
 - [0007: `RetryLater` consumes an attempt](docs/adr/0007-retry-later-consumes-an-attempt.md)
 - [0008: cancelling keeps the row](docs/adr/0008-cancel-keeps-the-row.md)
 - [0009: message expiry](docs/adr/0009-message-expiry.md)
+- [0010: coordinating schedules and limits](docs/adr/0010-coordinating-schedules-and-limits.md)
+- [0011: following a key](docs/adr/0011-following-a-key.md)
 
 ## Development
 

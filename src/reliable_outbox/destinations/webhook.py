@@ -18,9 +18,13 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 from datetime import UTC
 from email.utils import parsedate_to_datetime
+from typing import Literal
 
 from reliable_outbox.envelope import Envelope
 from reliable_outbox.exceptions import PermanentError, RetryLater
+
+from .cloudevents import CONTENT_TYPE, check_source, to_cloudevent
+from .standard_webhooks import decode_secrets, sign_standard
 
 SIGNATURE_HEADER = "X-Outbox-Signature"
 MESSAGE_ID_HEADER = "X-Outbox-Message-Id"
@@ -107,7 +111,8 @@ def verify_signature(
     except (KeyError, ValueError):
         return False
     current = time.time() if now is None else now
-    if abs(current - timestamp) > tolerance:
+    # Compared, not subtracted: an absurdly long integer overflows a float.
+    if not current - tolerance <= timestamp <= current + tolerance:
         return False
     expected = [_mac(body, key, timestamp).encode() for key in _secrets(secret)]
     return any(hmac.compare_digest(e, r) for e in expected for r in received)
@@ -118,7 +123,13 @@ class WebhookDestination:
 
     To rotate, set ``secret`` to ``[new, old]``: every request is signed with
     both. Old last, because receivers on 0.3 read only the last signature.
+
+    ``signature="standard"`` signs as Standard Webhooks specifies instead, with a
+    base64 (``whsec_...``) secret. ``cloudevents_source`` sends the body as a
+    CloudEvent with that ``source``.
     """
+
+    transactional = False
 
     def __init__(
         self,
@@ -127,10 +138,17 @@ class WebhookDestination:
         secret: Secrets,
         timeout: float = 10.0,
         headers: Mapping[str, str] | None = None,
+        signature: Literal["outbox", "standard"] = "outbox",
+        cloudevents_source: str | None = None,
     ) -> None:
         if not url.startswith(("https://", "http://")):
             raise ValueError("Webhook url must be http(s).")
-        _secrets(secret)  # reject an empty one at startup
+        if signature not in ("outbox", "standard"):
+            raise ValueError(f"signature must be 'outbox' or 'standard', got {signature!r}.")
+        # Reject a bad one at startup.
+        _ = decode_secrets(secret) if signature == "standard" else _secrets(secret)
+        self._signature = signature
+        self._source = None if cloudevents_source is None else check_source(cloudevents_source)
         self.url = url
         self._secret = secret
         self.timeout = timeout
@@ -140,16 +158,23 @@ class WebhookDestination:
         return f"<WebhookDestination {self.url}>"
 
     def deliver(self, envelope: Envelope) -> None:
-        body = json.dumps(envelope.to_dict(), separators=(",", ":"), sort_keys=True).encode()
+        data = envelope.to_dict() if self._source is None else to_cloudevent(envelope, self._source)
+        body = json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+        message_id = str(envelope.message_id)
+        signed = (
+            sign_standard(body, self._secret, message_id=message_id)
+            if self._signature == "standard"
+            else {SIGNATURE_HEADER: sign(body, self._secret)}
+        )
         request = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
             self.url,
             data=body,
             method="POST",
             headers={
                 **self.headers,
-                "Content-Type": "application/json",
-                MESSAGE_ID_HEADER: str(envelope.message_id),
-                SIGNATURE_HEADER: sign(body, self._secret),
+                "Content-Type": "application/json" if self._source is None else CONTENT_TYPE,
+                MESSAGE_ID_HEADER: message_id,
+                **signed,
             },
         )
         try:
