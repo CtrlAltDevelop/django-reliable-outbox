@@ -1,7 +1,8 @@
 # =============================================================================
 # Release: build once, publish to PyPI with trusted publishing.
 # =============================================================================
-# Runs on a version tag. No API token exists anywhere: PyPI trusts this
+# Runs when a GitHub release is published, for a commit that is on main. Pushing
+# a tag alone does nothing. No API token exists anywhere: PyPI trusts this
 # workflow's OIDC identity, configured once under the project's "Publishing"
 # settings (owner CtrlAltDevelop, repo django-reliable-outbox, workflow
 # release.yml, environment pypi).
@@ -9,8 +10,8 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions: {}
 
@@ -24,7 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0 # the next step needs main's history
           persist-credentials: false
+      - name: The release is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; releases are made from main only"
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.15.3"

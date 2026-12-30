@@ -24,6 +24,7 @@ Redis destination test.
 - Keep each change focused, with tests that fail without it.
 - `make check` must pass: `ruff check`, `ruff format --check`, `mypy` (strict)
   and the full test suite.
+- CI runs the tests on pull requests into `develop` and `main`.
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
   `feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`, short and imperative.
 - Update `CHANGELOG.md` under *Unreleased* for anything a user would notice.
@@ -33,6 +34,8 @@ Redis destination test.
 ## Releasing
 
 Bump `version` in `pyproject.toml` and `src/reliable_outbox/__init__.py`, move
-the *Unreleased* changelog entries under the new version, and push a `vX.Y.Z`
-tag. The release workflow builds and publishes to PyPI through trusted
-publishing.
+the *Unreleased* changelog entries under the new version, and merge that to
+`main` by pull request. Then publish a GitHub release for `main` with the new tag
+`vX.Y.Z`. The release workflow checks that the commit is on `main` and that the tag
+matches the version, then builds and publishes to PyPI through trusted
+publishing. A pushed tag alone publishes nothing.
