@@ -12,6 +12,23 @@ class PermanentError(Exception):
     """
 
 
+class CancelMessage(Exception):
+    """Raise from a handler or job when the work is no longer wanted.
+
+    The message ends as ``cancelled`` with ``reason``, not dead: nobody has to
+    look at it, and it stops holding its ``key``. The run's database writes roll
+    back.
+    """
+
+    def __init__(self, reason: str = "") -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class PayloadTooLarge(ValueError):
+    """The payload is over ``MAX_PAYLOAD_BYTES``."""
+
+
 class LeaseLost(Exception):
     """Our lease expired and another worker re-claimed the message mid-run."""
 

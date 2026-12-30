@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,6 +16,8 @@ from django.db.models.functions import Now
 from .conf import get_settings
 from .models import ClaimPause, InboxMessage, OutboxMessage, Status
 from .waiting import notify
+
+_OUTCOME_POLL = 0.1
 
 
 def requeueable(rows: QuerySet[OutboxMessage]) -> QuerySet[OutboxMessage]:
@@ -155,6 +158,58 @@ def cancel(
     if count:
         notify(alias)  # later messages of a cancelled key may now be due
     return count
+
+
+def cancel_unique(
+    name: str, unique_key: str, *, reason: str = "", by: str = "", using: str | None = None
+) -> bool:
+    """Withdraw the pending message holding this ``unique_key``, e.g. a debounced job.
+
+    False if there is none, or if a worker is already running it.
+    """
+    if not name or not unique_key:
+        raise ValueError("name and unique_key must not be empty.")
+    alias = using or get_settings().DATABASE
+    rows = OutboxMessage.objects.using(alias).filter(
+        name=name, unique_key=unique_key, status=Status.PENDING
+    )
+    return bool(cancel(rows, reason=reason, by=by, using=alias))
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """How a message stands: its ``status`` and what its last run left behind."""
+
+    status: str
+    attempts: int
+    error: str
+    result: Any
+    """The return value of a job with ``store_result=True``, once delivered."""
+
+    @property
+    def finished(self) -> bool:
+        return self.status != Status.PENDING
+
+
+def outcome(message_id: UUID | str, *, wait: float = 0.0, using: str | None = None) -> Outcome:
+    """Look up a message by the id ``publish`` or ``enqueue`` returned.
+
+    With ``wait``, polls for up to that many seconds until it is finished; check
+    ``finished``, since it may not be. Raises ``OutboxMessage.DoesNotExist`` for
+    an unknown id, or one ``outbox_cleanup`` has removed.
+    """
+    if not wait >= 0:
+        raise ValueError(f"wait must not be negative, got {wait!r}.")
+    rows = OutboxMessage.objects.using(using or get_settings().DATABASE).filter(
+        message_id=message_id
+    )
+    deadline = time.monotonic() + wait
+    while True:
+        found = Outcome(*rows.values_list("status", "attempts", "last_error", "result").get())
+        remaining = deadline - time.monotonic()
+        if found.finished or remaining <= 0:
+            return found
+        time.sleep(min(remaining, _OUTCOME_POLL))
 
 
 def _pause_target(name: str | None, destination: str | None) -> tuple[str, str]:

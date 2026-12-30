@@ -172,6 +172,39 @@ add `on_conflict="replace", delay=...` to debounce. To send one event to several
 destinations, each retried on its own, use
 `publish_fanout(event_type, payload, destinations=["default", "audit"])`.
 
+**Checks before the write.** Register a function per event type or pattern;
+whatever it raises reaches the caller and nothing is written. A schema
+library's entry point fits as it is:
+
+```python
+from reliable_outbox import payload_validator
+
+payload_validator("order.created")(OrderCreated.model_validate)
+```
+
+`MAX_PAYLOAD_BYTES` refuses larger payloads with `PayloadTooLarge`.
+
+**Tracing a chain of messages.** With `CORRELATION = True`, every message gets a
+`correlation_id` header (the first message's id, or the one you pass in
+`headers`), and one sent by a handler or job also gets its `causation_id`.
+
+**From model changes.** To publish on every save and delete of a model:
+
+```python
+from reliable_outbox.model_events import publish_model_events
+
+publish_model_events(Order, payload=lambda order: {"id": order.pk, "total": order.total})
+```
+
+in `AppConfig.ready()` sends `shop.order.created`, `.updated` and `.deleted`,
+with one `key` per row. Saving outside `atomic()` raises `NotInTransaction`
+before anything is written. Like all signals it misses `QuerySet.update` and
+`bulk_create`.
+
+**From async code**, `await apublish(...)` and `await some_job.aenqueue(...)`
+commit on their own. To publish together with other writes, put both in one
+`sync_to_async` function with `transaction.atomic()`.
+
 ### Jobs
 
 ```python
@@ -195,12 +228,38 @@ Per-job policy goes on the decorator:
     retry_on=(ConnectionError, TimeoutError),  # retry only these; anything else is dead at once
     dont_retry_on=(KeyError,),           # dead at once, like PermanentError (wins over retry_on)
     priority=5,                          # default priority of this job's messages
+    retry_delays=(10, 60, 600),          # seconds before each retry, instead of backoff
+    expires_in=timedelta(hours=1),       # cancelled if not run this long after it was due
+    unique=True,                         # one pending message per distinct set of arguments
+    store_result=True,                   # keep the return value (JSON) on the row
 )
 def sync_customer(customer_id: int) -> None: ...
 ```
 
+`enqueue_with` also takes `retries=` and `headers=` for one message.
+
+**The message being run.** A job receives only its arguments. The rest is in
+`current_message()`: `message_id` (a stable idempotency key across retries),
+`attempt`, `headers`, `key`.
+
+**Results.** `operations.outcome(message_id, wait=5)` returns the message's
+`status`, `attempts`, `error` and `result`, polling for up to `wait` seconds
+until it is `finished`. A result lives as long as its row (`outbox_cleanup`).
+
+**Chains.** Each job is enqueued in the transaction that completes the one
+before it, so a crash neither skips nor repeats a link, and a failed job stops
+the chain:
+
+```python
+fetch.enqueue_with(args=[7], then=[resize.call(7), notify.call(user_id=3)])
+```
+
+**Giving up.** Raise `CancelMessage("order was deleted")` in a handler or job when
+the work is no longer wanted: the message ends as `cancelled`, not dead.
+
 `timeout` uses `SIGALRM`, so it is enforced on a worker's main thread only:
-run timed jobs on a `--concurrency 1` worker. With `--concurrency` above 1 (or
+run timed jobs on a `--concurrency 1` worker. `@handler("order.*", timeout=30)`
+does the same for a handler. With `--concurrency` above 1 (or
 on Windows) the limit is skipped, with a warning.
 
 **Priority.** Workers claim the highest `priority` first, oldest first within
@@ -221,6 +280,7 @@ A repeat while the first is pending or running returns the existing
 schedule, unless a worker already has the first one leased, in which case that
 run goes ahead untouched and the repeat is dropped. The key is scoped to the
 job's name and frees up once the message is delivered or dead.
+`operations.cancel_unique("reindex", "product-42")` withdraws the pending one.
 
 ### Async handlers and jobs
 
@@ -279,6 +339,10 @@ python manage.py outbox_requeue --all
 ```
 
 or with the admin's *Requeue selected dead messages* action.
+
+To react in code, set `"DEAD_LETTER_EVENT": "outbox.dead"`. That event is
+published in the transaction that buries the message, with its `message_id`,
+`name`, `key`, `destination`, `attempts` and `error`.
 
 ### Cancelling
 
@@ -479,6 +543,28 @@ forever, and holds later messages of its `key` whichever worker they match.
 Exact `--name` filters are indexed; patterns, `--destination` and `--exclude` scan
 past the messages they skip.
 
+### Around every run
+
+`MIDDLEWARE` lists factories, shaped like Django's request middleware, wrapped
+around every handler, job and delivery:
+
+```python
+def tenant(next_run):
+    def run(envelope):
+        with use_tenant(envelope.headers["tenant"]):
+            return next_run(envelope)
+    return run
+
+RELIABLE_OUTBOX = {"MIDDLEWARE": ["shop.outbox.tenant"]}
+```
+
+It runs inside the acknowledgement's transaction. Returning without calling
+`next_run` marks the message delivered; raising fails the attempt.
+
+The logging filter `reliable_outbox.logs.MessageContextFilter` adds
+`outbox_id`, `outbox_name`, `outbox_key` and `outbox_attempt` to every log
+record, yours included (`-` outside a run).
+
 ### Tracing
 
 ```python
@@ -577,6 +663,10 @@ All keys are optional and validated at startup; unknown keys are an error.
 | `TRACING` | `False` | Carry the OpenTelemetry context from publish to delivery. |
 | `SCHEDULES` | `{}` | Recurring jobs and events; see [Schedules](#schedules). |
 | `LIMITS` | `{}` | Per-name `rate` and `concurrency`; see [Pausing and limits](#pausing-and-limits). |
+| `MAX_PAYLOAD_BYTES` | `None` | Refuse larger payloads, measured as JSON. |
+| `CORRELATION` | `False` | Add `correlation_id` and `causation_id` headers. |
+| `DEAD_LETTER_EVENT` | `None` | Event type to publish when a message is dead-lettered. |
+| `MIDDLEWARE` | `()` | Dotted paths of factories wrapped around every run, outermost first. |
 | `RETENTION_HOURS` | `168` | Default age for `outbox_cleanup`. |
 | `AUTODISCOVER` | `("jobs", "outbox_handlers")` | Modules imported from every installed app at startup. |
 

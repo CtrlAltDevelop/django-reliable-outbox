@@ -6,7 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Performance
+Run `migrate` (0012, a nullable column, no table rewrite) before upgrading web
+and worker processes. Upgrade every worker before you use the new job chains:
+a 0.4 worker runs the first job and drops the rest.
+
+### Added
+
+- `current_message()`: the id, attempt and headers of the message being run,
+  for jobs too.
+- `@job(store_result=True)` and `operations.outcome(message_id, wait=...)`.
+- Job chains: `enqueue_with(then=[other.call(...)])`.
+- `@job(retry_delays=...)`, `@job(expires_in=...)` and `@job(unique=True)`.
+- `enqueue_with(retries=..., headers=...)` for a single message.
+- `CancelMessage`: a handler or job ends its own message as cancelled.
+- `@handler(..., timeout=...)`.
+- `apublish()`, `Job.aenqueue()` and `Job.aenqueue_with()` for async code.
+- `payload_validator()` and `MAX_PAYLOAD_BYTES` refuse bad events at `publish`.
+- `CORRELATION`: `correlation_id` and `causation_id` headers.
+- `publish_model_events()`: events for a model's saves and deletes.
+- `operations.cancel_unique()` withdraws a pending unique or debounced message.
+- `DEAD_LETTER_EVENT`: publish an event when a message is dead-lettered.
+- `MIDDLEWARE`: code wrapped around every run.
+- `logs.MessageContextFilter` puts the running message on every log record.
+
+### Changed
 
 Measured with the new `bench/micro.py`, before and after on one machine.
 

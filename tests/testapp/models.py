@@ -14,3 +14,12 @@ class Handled(models.Model):
 
     def __str__(self) -> str:
         return f"{self.name} {self.key}:{self.seq}"
+
+
+class Invoice(models.Model):
+    """Publishes its changes, through ``publish_model_events`` in the tests."""
+
+    number = models.CharField(max_length=20)
+
+    def __str__(self) -> str:
+        return self.number

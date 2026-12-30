@@ -130,6 +130,19 @@ class OutboxSettings:
     LIMITS: Mapping[str, LimitConfig] = field(default_factory=dict)
     """Job or event name → ``{"rate": "10/m", "concurrency": 2}``."""
 
+    MAX_PAYLOAD_BYTES: int | None = None
+    """Refuse larger payloads, measured as the JSON that would be stored."""
+
+    CORRELATION: bool = False
+    """Add ``correlation_id`` and ``causation_id`` headers: what a run sends
+    carries the id of the chain's first message and of the one being run."""
+
+    DEAD_LETTER_EVENT: str | None = None
+    """Publish an event of this type, atomically, when a message is dead-lettered."""
+
+    MIDDLEWARE: tuple[str, ...] = ()
+    """Dotted paths of factories wrapped around every run, outermost first."""
+
     RETENTION_HOURS: float = 24.0 * 7
     AUTODISCOVER: tuple[str, ...] = ("jobs", "outbox_handlers")
 
@@ -275,8 +288,8 @@ def _limit(name: str, entry: Mapping[str, Any]) -> LimitConfig:
 
 def _validate_scalars(values: dict[str, Any]) -> None:
     """Check the plain numeric, boolean and choice settings in place."""
-    for name in ("BATCH_SIZE", "MAX_ATTEMPTS"):
-        if name in values:
+    for name in ("BATCH_SIZE", "MAX_ATTEMPTS", "MAX_PAYLOAD_BYTES"):
+        if name in values and (name != "MAX_PAYLOAD_BYTES" or values[name] is not None):
             _positive(name, values[name], integer=True)
     for name in (
         "LEASE_SECONDS",
@@ -288,7 +301,13 @@ def _validate_scalars(values: dict[str, Any]) -> None:
         if name in values:
             _positive(name, values[name])
             values[name] = float(values[name])
-    for name in ("REQUIRE_TRANSACTION", "BLOCK_KEY_ON_DEAD_LETTER", "NOTIFY", "TRACING"):
+    for name in (
+        "REQUIRE_TRANSACTION",
+        "BLOCK_KEY_ON_DEAD_LETTER",
+        "NOTIFY",
+        "TRACING",
+        "CORRELATION",
+    ):
         if name in values:
             _flag(name, values[name])
     if values.get("TRACING"):
@@ -298,6 +317,12 @@ def _validate_scalars(values: dict[str, Any]) -> None:
             raise ImproperlyConfigured(
                 f"{SETTING_NAME}['TRACING'] needs django-reliable-outbox[opentelemetry]."
             ) from exc
+
+    event = values.get("DEAD_LETTER_EVENT")
+    if event is not None and (not isinstance(event, str) or not 0 < len(event) <= 255):
+        raise ImproperlyConfigured(
+            f"{SETTING_NAME}['DEAD_LETTER_EVENT'] must be an event type or None, got {event!r}."
+        )
 
     if "BACKOFF" in values and values["BACKOFF"] not in BACKOFF_STRATEGIES:
         raise ImproperlyConfigured(
@@ -321,6 +346,12 @@ def load(raw: Mapping[str, Any] | None) -> OutboxSettings:
         )
     if "AUTODISCOVER" in values:
         values["AUTODISCOVER"] = tuple(str(module) for module in values["AUTODISCOVER"])
+
+    if "MIDDLEWARE" in values:
+        paths = values["MIDDLEWARE"]
+        if not isinstance(paths, list | tuple) or not all(isinstance(p, str) for p in paths):
+            raise ImproperlyConfigured(f"{SETTING_NAME}['MIDDLEWARE'] is a list of dotted paths.")
+        values["MIDDLEWARE"] = tuple(paths)
 
     if "DESTINATIONS" in values:
         values["DESTINATIONS"] = _destinations(values["DESTINATIONS"])

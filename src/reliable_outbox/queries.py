@@ -233,7 +233,7 @@ _HOLDS_KEY = (
 )
 
 
-def _fence(claim: Claim, worker: str) -> dict[str, int | str]:
+def _fence(claim: Claim, worker: str) -> dict[str, Any]:
     return {"id": claim.id, "attempts": claim.attempts, "worker": worker}
 
 
@@ -260,16 +260,21 @@ def mark_started(alias: str, claim: Claim, *, worker: str) -> bool:
         return bool(cursor.rowcount == 1)
 
 
-def mark_delivered(alias: str, claim: Claim, *, worker: str) -> bool:
-    """Acknowledge a message. False means the lease was lost to another worker."""
+def mark_delivered(alias: str, claim: Claim, *, worker: str, result: str | None = None) -> bool:
+    """Acknowledge a message. False means the lease was lost to another worker.
+
+    ``result`` is a JSON text to keep, for jobs with ``store_result``.
+    """
+    # Named only when used, so events never depend on the column.
+    keep = "" if result is None else ", result = %(result)s::jsonb"
     with connections[alias].cursor() as cursor:
         cursor.execute(
             f"""
             UPDATE {TABLE}
-            SET status = 'delivered', completed_at = now(), locked_until = NULL
+            SET status = 'delivered', completed_at = now(), locked_until = NULL{keep}
             WHERE {_FENCE} AND {_HOLDS_KEY}
             """,
-            _fence(claim, worker),
+            {"result": result, **_fence(claim, worker)},
         )
         return bool(cursor.rowcount == 1)
 
@@ -360,6 +365,21 @@ def mark_dead(alias: str, claim: Claim, *, worker: str, error: str, traceback: s
                 "traceback": _storable(traceback),
                 **_fence(claim, worker),
             },
+        )
+        return bool(cursor.rowcount == 1)
+
+
+def mark_cancelled(alias: str, claim: Claim, *, worker: str, reason: str) -> bool:
+    """End a message whose own run raised ``CancelMessage``."""
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            f"""
+            UPDATE {TABLE}
+            SET status = 'cancelled', completed_at = now(), locked_until = NULL,
+                locked_by = '', cancelled_by = 'handler', cancel_reason = %(reason)s
+            WHERE {_FENCE}
+            """,
+            {"reason": _storable(reason), **_fence(claim, worker)},
         )
         return bool(cursor.rowcount == 1)
 

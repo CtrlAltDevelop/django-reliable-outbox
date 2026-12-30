@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from django.db import Error, connections, transaction
 from django.utils import timezone
@@ -24,10 +25,14 @@ from .awaiting import resolve
 from .backoff import retry_delay
 from .conf import get_settings
 from .destinations import get_destination
-from .exceptions import LeaseLost, PermanentError, RetryLater, WorkerLost
+from .envelope import Envelope, running
+from .exceptions import CancelMessage, LeaseLost, PermanentError, RetryLater, WorkerLost
+from .execution import execute
 from .jobs import UnknownJob, get_job
 from .leases import Delivery, current_delivery
+from .middleware import load_middleware
 from .models import Kind
+from .publishing import _event, write_message
 from .queries import Claim, ClaimFilter
 from .signals import message_dead_lettered, message_delivered, message_failed
 from .timeouts import deadline
@@ -37,6 +42,7 @@ from .waiting import make_waiter
 logger = logging.getLogger(__name__)
 
 _TRACEBACK_LIMIT = 20_000
+_ERROR_LIMIT = 1_000  # in the dead-letter event
 _NAME_LIMIT = 100  # OutboxMessage.locked_by
 
 
@@ -119,6 +125,8 @@ class Worker:
         self._block_on_dead = config.BLOCK_KEY_ON_DEAD_LETTER
         self._backoff_base = config.BACKOFF_BASE_SECONDS
         self._backoff_cap = config.BACKOFF_MAX_SECONDS
+        self._dead_letter_event = config.DEAD_LETTER_EVENT
+        load_middleware()  # a bad path must stop the worker, not fail every message
         self._rng = random.Random()  # noqa: S311 - jitter, not cryptography
 
     def stop(self) -> None:
@@ -243,9 +251,10 @@ class Worker:
         or neither does. A destination that writes nothing to this database gets
         none (False): its acknowledgement is a statement of its own.
         """
-        if claim.kind == Kind.EVENT and not getattr(
+        external = claim.kind == Kind.EVENT and not getattr(
             get_destination(claim.destination), "transactional", True
-        ):
+        )
+        if external and not load_middleware():  # middleware may write to the database
             yield False
             return
         with transaction.atomic(using=self.alias):
@@ -279,8 +288,12 @@ class Worker:
         With ``follow``, a delivered message with a ``key`` also returns the next
         message of that key, already leased, if this worker may run it now.
         """
-        if claim.lapsed and not self._resume(claim):
-            return None
+        with running(claim.envelope):
+            if claim.lapsed and not self._resume(claim):
+                return None
+            return self._run(claim, follow=follow)
+
+    def _run(self, claim: Claim, *, follow: bool) -> Claim | None:
         following: Claim | None = None
         started = time.monotonic()
         queued_for = (timezone.now() - claim.envelope.created_at).total_seconds()
@@ -290,8 +303,10 @@ class Worker:
         committed: list[bool] = []
         try:
             with delivery_span(claim.envelope), self._transaction(claim, committed) as shared:
-                self._dispatch(claim)
-                if not queries.mark_delivered(self.alias, claim, worker=self.name):
+                result = execute(
+                    claim.envelope, functools.partial(self._dispatch, claim), self.alias
+                )
+                if not queries.mark_delivered(self.alias, claim, worker=self.name, result=result):
                     raise LeaseLost
                 if not shared:
                     committed.append(True)
@@ -306,6 +321,14 @@ class Worker:
                 claim.envelope.name,
                 claim.envelope.message_id,
             )
+        except CancelMessage as exc:
+            if queries.mark_cancelled(self.alias, claim, worker=self.name, reason=exc.reason):
+                logger.info(
+                    "%s %s cancelled itself: %s",
+                    claim.envelope.name,
+                    claim.envelope.message_id,
+                    exc.reason,
+                )
         except KeyboardInterrupt:
             raise  # a second shutdown signal: stop now, the lease will expire
         except BaseException as exc:
@@ -343,18 +366,17 @@ class Worker:
             return False
         return queries.mark_started(self.alias, claim, worker=self.name)
 
-    def _dispatch(self, claim: Claim) -> None:
+    def _dispatch(self, claim: Claim, envelope: Envelope) -> Any:
         if claim.kind == Kind.JOB:
-            entry = get_job(claim.envelope.name)
+            entry = get_job(envelope.name)
             if entry.timeout is not None and entry.timeout >= self.lease_seconds:
                 _warn_timeout_beyond_lease(entry.name, entry.timeout, self.lease_seconds)
             # SIGALRM cannot stop a coroutine; Job.run cancels those itself.
             limit = None if entry.is_async else entry.timeout
             with deadline(limit, label=f"Job {entry.name}"):
-                entry.run(claim.envelope.payload)
-        else:
-            destination = get_destination(claim.destination)
-            resolve(destination.deliver(claim.envelope))  # type: ignore[func-returns-value]
+                return entry.run(envelope.payload)
+        destination = get_destination(claim.destination)
+        return resolve(destination.deliver(envelope))  # type: ignore[func-returns-value]
 
     @staticmethod
     def _is_permanent(claim: Claim, exc: BaseException) -> bool:
@@ -365,19 +387,61 @@ class Worker:
                 pass  # a deploy in progress: fall through and let it retry
         return isinstance(exc, PermanentError)
 
+    @staticmethod
+    def _chosen_delay(claim: Claim) -> float | None:
+        """The wait a job lists in ``retry_delays`` for this attempt; the last repeats."""
+        if claim.kind != Kind.JOB:
+            return None
+        try:
+            delays = get_job(claim.envelope.name).retry_delays
+        except UnknownJob:
+            return None
+        return delays[min(claim.attempts, len(delays)) - 1] if delays else None
+
+    def _bury(self, claim: Claim, error: str, trace: str) -> bool:
+        """Dead-letter a message and, if asked for, publish that in the same transaction."""
+        event = self._dead_letter_event
+        with transaction.atomic(using=self.alias):
+            recorded = queries.mark_dead(
+                self.alias, claim, worker=self.name, error=error, traceback=trace
+            )
+            # Its own failure must not set off another one.
+            if not recorded or event is None or claim.envelope.name == event:
+                return recorded
+            try:
+                with transaction.atomic(using=self.alias):
+                    self._announce_dead(event, claim, error)
+            except Exception:  # a bad event must not keep the message alive
+                logger.exception("Could not publish %s", event)
+            return recorded
+
+    def _announce_dead(self, event: str, claim: Claim, error: str) -> None:
+        envelope = claim.envelope
+        payload = {
+            "id": claim.id,
+            "message_id": envelope.message_id,
+            "kind": envelope.kind,
+            "name": envelope.name,
+            "key": envelope.key,
+            "destination": claim.destination,
+            "attempts": claim.attempts,
+            "error": queries._storable(error)[:_ERROR_LIMIT],
+        }
+        write_message(**_event(event, payload), using=self.alias)
+
     def _handle_failure(self, claim: Claim, exc: BaseException) -> None:
         envelope = claim.envelope
         error = _describe(exc)
         trace = "".join(traceback.format_exception(exc))[-_TRACEBACK_LIMIT:]
         if self._is_permanent(claim, exc) or claim.attempts >= envelope.max_attempts:
-            recorded = queries.mark_dead(
-                self.alias, claim, worker=self.name, error=error, traceback=trace
-            )
+            recorded = self._bury(claim, error, trace)
             outcome = "dead-lettered"
             retry_in = None
         else:
             if isinstance(exc, RetryLater):
                 delay = min(exc.delay, self._backoff_cap)
+            elif (chosen := self._chosen_delay(claim)) is not None:
+                delay = chosen
             else:
                 delay = retry_delay(
                     claim.backoff,

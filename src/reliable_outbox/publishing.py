@@ -9,19 +9,25 @@ pick it up even if this process dies on the next line.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
 
+from asgiref.sync import sync_to_async
 from django.core.exceptions import ImproperlyConfigured
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models, transaction
 from django.db.models.functions import Now
 
 from .conf import ON_CONFLICT_CHOICES, Backoff, OnConflict, check_priority, get_settings
+from .envelope import current_message
+from .exceptions import PayloadTooLarge
 from .models import Kind, OutboxMessage, Status
 from .tracing import inject_headers
+from .validation import validate_payload
 
 
 class NotInTransaction(RuntimeError):
@@ -170,6 +176,7 @@ def _row(
     unique_key: str | None = None,
     on_conflict: OnConflict = "skip",
     expires_at: datetime | None = None,
+    expires_in: timedelta | None = None,
 ) -> tuple[dict[str, Any], OnConflict]:
     """Validate one message and turn it into model fields."""
     if run_at is not None and delay is not None:
@@ -185,6 +192,7 @@ def _row(
     if on_conflict not in ON_CONFLICT_CHOICES:
         raise ValueError(f"on_conflict must be one of {ON_CONFLICT_CHOICES}, got {on_conflict!r}.")
     check_priority(priority)
+    _check_size(name, payload)
 
     # A relative delay is added to the database clock, like every other time
     # the worker compares against, so app-server skew can't shift it.
@@ -194,23 +202,57 @@ def _row(
             Now() + models.Value(delay), output_field=models.DateTimeField()
         )
 
+    expiry: datetime | models.Expression | None = expires_at
+    if expires_at is None and expires_in is not None:
+        # Counted from when it is due, or a long delay would expire it first.
+        expiry = (
+            run_at + expires_in
+            if run_at is not None
+            else models.ExpressionWrapper(
+                Now() + models.Value((delay or timedelta()) + expires_in),
+                output_field=models.DateTimeField(),
+            )
+        )
+
+    message_id = uuid.uuid4()
     fields: dict[str, Any] = {
-        "message_id": uuid.uuid4(),
+        "message_id": message_id,
         "kind": kind,
         "name": name,
         "payload": payload,
-        "headers": inject_headers(headers or {}),
+        "headers": inject_headers({**_correlation(message_id), **(headers or {})}),
         "key": key,
         "destination": destination,
         "max_attempts": max_attempts,
         "backoff": backoff,
         "priority": priority,
         "unique_key": unique_key,
-        "expires_at": expires_at,
+        "expires_at": expiry,
     }
     if scheduled is not None:
         fields["run_at"] = scheduled
     return fields, on_conflict
+
+
+def _check_size(name: str, payload: Any) -> None:
+    limit = get_settings().MAX_PAYLOAD_BYTES
+    if limit is None:
+        return
+    size = len(json.dumps(payload, cls=DjangoJSONEncoder).encode())
+    if size > limit:
+        raise PayloadTooLarge(f"The payload of {name!r} is {size} bytes; the limit is {limit}.")
+
+
+def _correlation(message_id: uuid.UUID) -> dict[str, str]:
+    if not get_settings().CORRELATION:
+        return {}
+    cause = current_message()
+    if cause is None:
+        return {"correlation_id": str(message_id)}
+    return {
+        "correlation_id": str(cause.headers.get("correlation_id", cause.message_id)),
+        "causation_id": str(cause.message_id),
+    }
 
 
 _UNIQUE_ATTEMPTS = 3
@@ -321,6 +363,16 @@ def publish(
     return write_message(**message, using=using)
 
 
+async def apublish(event_type: str, payload: Any, **options: Any) -> uuid.UUID:
+    """``publish`` from async code, with the same options.
+
+    Django has no async ``transaction.atomic()``, so this commits on its own. To
+    publish together with other writes, put both in one ``sync_to_async`` function.
+    """
+    message_id: uuid.UUID = await sync_to_async(publish)(event_type, payload, **options)
+    return message_id
+
+
 def publish_fanout(
     event_type: str,
     payload: Any,
@@ -400,6 +452,7 @@ def _event(
         raise ImproperlyConfigured(f"Unknown outbox destination {target!r}.")
     if max_attempts is not None and max_attempts < 1:
         raise ValueError("max_attempts must be at least 1.")
+    validate_payload(event_type, payload)
     return {
         "kind": Kind.EVENT,
         "name": event_type,
